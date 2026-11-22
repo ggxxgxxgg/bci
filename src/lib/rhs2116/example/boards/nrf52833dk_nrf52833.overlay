@@ -1,0 +1,18 @@
+/* SPDX-License-Identifier: Apache-2.0 */
+&lfclk {
+	k32src = "rc";
+	k32src-accuracy-ppm = <500>;
+};
+
+/* Use the DK's Arduino SPI3 pins, including D10 as active-low CS. */
+&spi3 {
+	status = "okay";
+
+	rhs2116: rhs2116@0 {
+		compatible = "intan,rhs2116";
+		reg = <0>;
+		spi-max-frequency = <4000000>;
+		spi-cs-setup-delay-ns = <20>;
+		spi-cs-hold-delay-ns = <20>;
+	};
+};

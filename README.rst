@@ -1,97 +1,36 @@
-.. zephyr:code-sample:: blinky
-   :name: Blinky
-   :relevant-api: gpio_interface
+.. zephyr:code-sample:: rhs2116_emg
+   :name: RHS2116 Bluetooth EMG peripheral
+   :relevant-api: bluetooth
 
-   Blink an LED forever using the GPIO API.
+   Stream 16 channels of RHS2116 AC ADC samples over Bluetooth LE.
 
 Overview
 ********
 
-The Blinky sample blinks an LED forever using the :ref:`GPIO API <gpio_api>`.
+The application advertises as ``NRF52-BT-TEST`` with the FADE service.
+FAD1 accepts JSON commands, FAD2 notifies JSON replies, and FAD3 notifies
+421-byte sample packets. A packet begins with ``0x02`` followed by ten
+big-endian records. Each record contains a 64-bit uptime timestamp in
+microseconds, a 16-bit channel count of 16, and 16 unsigned 16-bit AC ADC
+values in channel order. The nominal scan rate is 1 kHz.
 
-The source code shows how to:
-
-#. Get a pin specification from the :ref:`devicetree <dt-guide>` as a
-   :c:struct:`gpio_dt_spec`
-#. Configure the GPIO pin as an output
-#. Toggle the pin forever
-
-See :zephyr:code-sample:`pwm-blinky` for a similar sample that uses the PWM API instead.
-
-.. _blinky-sample-requirements:
-
-Requirements
-************
-
-Your board must:
-
-#. Have an LED connected via a GPIO pin (these are called "User LEDs" on many of
-   Zephyr's :ref:`boards`).
-#. Have the LED configured using the ``led0`` devicetree alias.
+The nRF52833 board overlay configures SPI3 with MOSI on P0.13, MISO on
+P0.20, SCK on P0.17 and active-low CS on P0.15. At startup the firmware
+holds RHS2116 stimulation disabled on P0.24, enables the LT3471 on P0.08
+and waits 100 ms before initializing the RHS2116. If chip initialization
+fails, it disables the LT3471 and leaves BLE available for diagnostics.
 
 Building and Running
 ********************
 
-Build and flash Blinky as follows, changing ``reel_board`` for your board:
-
 .. zephyr-app-commands::
-   :zephyr-app: samples/basic/blinky
-   :board: reel_board
+   :zephyr-app: .
+   :board: nrf52833dk/nrf52833
    :goals: build flash
    :compact:
 
-After flashing, the LED starts to blink and messages with the current LED state
-are printed on the console. If a runtime error occurs, the sample exits without
-printing to the console.
-
-Build errors
-************
-
-You will see a build error at the source code line defining the ``struct
-gpio_dt_spec led`` variable if you try to build Blinky for an unsupported
-board.
-
-On GCC-based toolchains, the error looks like this:
-
-.. code-block:: none
-
-   error: '__device_dts_ord_DT_N_ALIAS_led_P_gpios_IDX_0_PH_ORD' undeclared here (not in a function)
-
-Adding board support
-********************
-
-To add support for your board, add something like this to your devicetree:
-
-.. code-block:: DTS
-
-   / {
-   	aliases {
-   		led0 = &myled0;
-   	};
-
-   	leds {
-   		compatible = "gpio-leds";
-   		myled0: led_0 {
-   			gpios = <&gpio0 13 GPIO_ACTIVE_LOW>;
-                };
-   	};
-   };
-
-The above sets your board's ``led0`` alias to use pin 13 on GPIO controller
-``gpio0``. The pin flags :c:macro:`GPIO_ACTIVE_LOW` mean the LED is on when
-the pin is set to its low state, and off when the pin is in its high state.
-
-Tips:
-
-- See :dtcompatible:`gpio-leds` for more information on defining GPIO-based LEDs
-  in devicetree.
-
-- If you're not sure what to do, check the devicetrees for supported boards which
-  use the same SoC as your target. See :ref:`get-devicetree-outputs` for details.
-
-- See :zephyr_file:`include/zephyr/dt-bindings/gpio/gpio.h` for the flags you can use
-  in devicetree.
-
-- If the LED is built in to your board hardware, the alias should be defined in
-  your :ref:`BOARD.dts file <devicetree-in-out-files>`. Otherwise, you can
-  define one in a :ref:`devicetree overlay <set-devicetree-overlays>`.
+After flashing, open RTT channel 0 and reset. Look for
+``LT3471 enabled, RHS2116 ready``. Connect the host, negotiate ATT MTU
+424 or higher, and subscribe to FAD2 and FAD3. Send command 8 with
+``sr=1000`` to check the rate, command 3 to start and command 5 to stop.
+RTT reports sampling overruns and notification errors.

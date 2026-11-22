@@ -1,0 +1,5 @@
+# SPDX-License-Identifier: Apache-2.0
+
+description: Intan RHS2116 electrophysiology stimulator and amplifier
+compatible: "intan,rhs2116"
+include: spi-device.yaml
