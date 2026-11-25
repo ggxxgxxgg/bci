@@ -281,11 +281,16 @@ int rhs2116_convert(const rhs2116_handle_t *handle, uint8_t channel,
 int rhs2116_read_channels(const rhs2116_handle_t *handle, bool include_dc,
 			  rhs2116_sample_t samples[RHS2116_CHANNEL_COUNT])
 {
+	return rhs2116_read_channels_flags(handle, include_dc ? RHS2116_FLAG_DC : 0, samples);
+}
+
+int rhs2116_read_channels_flags(const rhs2116_handle_t *handle, uint32_t flags,
+				rhs2116_sample_t samples[RHS2116_CHANNEL_COUNT])
+{
 	uint32_t commands[RHS2116_CHANNEL_COUNT];
 	uint32_t results[RHS2116_CHANNEL_COUNT];
-	uint32_t flags = include_dc ? RHS2116_FLAG_DC : 0;
 
-	if (samples == NULL) {
+	if (samples == NULL || (flags & ~CONVERT_FLAGS) != 0) {
 		return -EINVAL;
 	}
 
@@ -300,9 +305,108 @@ int rhs2116_read_channels(const rhs2116_handle_t *handle, bool include_dc,
 	}
 
 	for (size_t channel = 0; channel < RHS2116_CHANNEL_COUNT; ++channel) {
-		samples[channel] = rhs2116_decode_sample(results[channel], include_dc);
+		samples[channel] = rhs2116_decode_sample(results[channel], (flags & RHS2116_FLAG_DC) != 0);
 	}
 
+	return 0;
+}
+
+struct rhs2116_bandwidth {
+	uint16_t hz;
+	uint16_t first;
+	uint16_t second;
+};
+
+/* RHS2116 bandwidth register codes in descending cutoff order. */
+static const struct rhs2116_bandwidth upper_bandwidths[] = {
+	{20000, 0x0008, 0x0004},
+	{15000, 0x000b, 0x0008},
+	{10000, 0x0011, 0x0010},
+	{7500, 0x0016, 0x0017},
+	{5000, 0x0021, 0x0025},
+	{3000, 0x0043, 0x004d},
+	{2500, 0x004d, 0x0059},
+	{2000, 0x005b, 0x006c},
+	{1500, 0x0081, 0x0097},
+	{1000, 0x00ae, 0x00de},
+	{750, 0x00e9, 0x0124},
+	{500, 0x015e, 0x01ab},
+	{300, 0x0246, 0x02c2},
+	{250, 0x02aa, 0x0345},
+	{200, 0x0358, 0x0407},
+	{150, 0x046c, 0x0548},
+	{100, 0x06a6, 0x07c5},
+	{0, 0x06a6, 0x07c5},
+};
+
+static const struct rhs2116_bandwidth lower_bandwidths[] = {
+	{1000, 0x000a, 0x000a},
+	{500, 0x000d, 0x000d},
+	{300, 0x000f, 0x000f},
+	{250, 0x0011, 0x0011},
+	{200, 0x0012, 0x0012},
+	{150, 0x0015, 0x0015},
+	{100, 0x0019, 0x0019},
+	{75, 0x001c, 0x001c},
+	{50, 0x0022, 0x0022},
+	{30, 0x002c, 0x002c},
+	{25, 0x0030, 0x0030},
+	{20, 0x0036, 0x0036},
+	{15, 0x003e, 0x003e},
+	{10, 0x0085, 0x0085},
+	{5, 0x0092, 0x0092},
+	{3, 0x0114, 0x0114},
+	{2, 0x0188, 0x0188},
+	{1, 0x032c, 0x032c},
+	{0, 0x3e10, 0x3e10},
+};
+
+static const struct rhs2116_bandwidth *select_bandwidth(const struct rhs2116_bandwidth *table,
+						       uint16_t hz)
+{
+	while (hz < table->hz) {
+		++table;
+	}
+	return table;
+}
+
+int rhs2116_configure_filter(const rhs2116_handle_t *handle, int lower_hz, int upper_hz,
+			    bool dsp, uint8_t dsp_cutoff)
+{
+	static const struct rhs2116_bandwidth default_upper = {7500, 0x0016, 0x0017};
+	static const struct rhs2116_bandwidth default_lower = {5, 0x00a8, 0x000a};
+	const struct rhs2116_bandwidth *upper = &default_upper;
+	const struct rhs2116_bandwidth *lower = &default_lower;
+
+	if (lower_hz < -1 || lower_hz > 1000 || upper_hz < -1 || upper_hz > 20000 ||
+	    dsp_cutoff > 15) {
+		return -EINVAL;
+	}
+	if (upper_hz >= 0) {
+		upper = upper_hz == 0 ? upper_bandwidths : select_bandwidth(upper_bandwidths, upper_hz);
+	}
+	if (lower_hz >= 0) {
+		lower = select_bandwidth(lower_bandwidths, lower_hz);
+	}
+
+	const struct {
+		uint8_t reg;
+		uint16_t value;
+	} settings[] = {
+		{RHS2116_REG_UPPER_BW_1, upper->first},
+		{RHS2116_REG_UPPER_BW_2, upper->second},
+		{RHS2116_REG_LOWER_BW_A, lower->first},
+		{RHS2116_REG_LOWER_BW_B, lower->second},
+		{RHS2116_REG_ADC_FORMAT, 0x0500 | (dsp ? 0x0010 : 0) | dsp_cutoff},
+	};
+
+	for (size_t i = 0; i < sizeof(settings) / sizeof(settings[0]); ++i) {
+		int err = rhs2116_write_register(handle, settings[i].reg, 0, settings[i].value);
+
+		if (err != 0) {
+			return err;
+		}
+	}
 	return 0;
 }
 

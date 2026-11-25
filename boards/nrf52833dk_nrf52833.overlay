@@ -4,6 +4,7 @@
 / {
 	zephyr,user {
 		lt3471-en-gpios = <&gpio0 8 GPIO_ACTIVE_HIGH>;
+		rhs2116-en-gpios = <&gpio0 31 GPIO_ACTIVE_HIGH>;
 		rhs2116-stim-en-gpios = <&gpio0 24 GPIO_ACTIVE_HIGH>;
 	};
 };

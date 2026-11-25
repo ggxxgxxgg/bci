@@ -88,6 +88,11 @@ int rhs2116_convert(const rhs2116_handle_t *handle, uint8_t channel,
 		    uint32_t flags, rhs2116_sample_t *sample);
 int rhs2116_read_channels(const rhs2116_handle_t *handle, bool include_dc,
 			  rhs2116_sample_t samples[RHS2116_CHANNEL_COUNT]);
+int rhs2116_read_channels_flags(const rhs2116_handle_t *handle, uint32_t flags,
+				rhs2116_sample_t samples[RHS2116_CHANNEL_COUNT]);
+/* A cutoff of -1 selects the driver's startup register values. */
+int rhs2116_configure_filter(const rhs2116_handle_t *handle, int lower_hz, int upper_hz,
+			    bool dsp, uint8_t dsp_cutoff);
 
 /* Command builders. Use flags appropriate to the command and a valid channel. */
 uint32_t rhs2116_cmd_read(uint8_t reg, uint32_t flags);
