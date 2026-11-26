@@ -45,6 +45,13 @@ west build --sysbuild -b nrf52833dk/nrf52833 \
   "-Dbci_EXTRA_CONF_FILE=$app/ota/app.conf" \
   "-DSB_CONFIG_BOOT_SIGNATURE_KEY_FILE=\"$key\"" \
   "-Dbci_CONFIG_MCUBOOT_IMGTOOL_SIGN_VERSION=\"$version\""
+
+west build --sysbuild -b nrf52dk/nrf52832 \
+  -d "$app/build_52832" "$app" -- \
+  "-DSB_CONF_FILE=$app/ota/sysbuild.conf" \
+  "-Dbci_EXTRA_CONF_FILE=$app/ota/app.conf" \
+  "-DSB_CONFIG_BOOT_SIGNATURE_KEY_FILE=\"$key\"" \
+  "-Dbci_CONFIG_MCUBOOT_IMGTOOL_SIGN_VERSION=\"$version\""
 ```
 
 ### 在 VS Code 中构建
