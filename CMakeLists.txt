@@ -13,6 +13,7 @@ endif()
 target_sources(app 
   PRIVATE 
   src/main.c
+  src/app/ble.c
   src/app/rhs2116.c
 )
 target_include_directories(app PRIVATE src/app)

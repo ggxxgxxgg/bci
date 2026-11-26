@@ -68,7 +68,11 @@ int rhs2116_nrfx_bind(rhs2116_handle_t *handle)
 	}
 
 	cfg.frequency = DT_PROP(RHS_NODE, spi_max_frequency);
-	cfg.rx_delay = DT_PROP(RHS_BUS, rx_delay);
+#if NRF_SPIM_HAS_RXDELAY
+	if (DT_NODE_HAS_PROP(RHS_BUS, rx_delay)) {
+		cfg.rx_delay = DT_PROP(RHS_BUS, rx_delay);
+	}
+#endif
 
 	/* Without a completion handler, nrfx waits for EasyDMA in place. */
 	err = nrfx_spim_init(&rhs_spim, &cfg, NULL, NULL);

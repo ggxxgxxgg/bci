@@ -1,0 +1,32 @@
+BasedOnStyle: LLVM
+
+# 主体用 Tab 缩进，换行后的参数用 4 个空格缩进。
+UseTab: ForIndentation
+TabWidth: 8
+IndentWidth: 4
+ContinuationIndentWidth: 4
+BracedInitializerIndentWidth: 4
+ColumnLimit: 100
+
+# 函数和控制语句的左花括号都紧跟上一段代码。
+BreakBeforeBraces: Attach
+AllowShortFunctionsOnASingleLine: None
+AllowShortIfStatementsOnASingleLine: Never
+AllowShortLoopsOnASingleLine: false
+SpaceBeforeParens: ControlStatements
+PointerAlignment: Right
+DerivePointerAlignment: false
+
+# 一行放不下时，拆分参数并使用固定的续行缩进。
+AlignAfterOpenBracket: DontAlign
+PenaltyReturnTypeOnItsOwnLine: 1000
+BinPackArguments: false
+BinPackParameters: false
+AllowAllArgumentsOnNextLine: false
+AllowAllParametersOfDeclarationOnNextLine: false
+
+# 对齐相邻的宏及赋值，保留头文件顺序和注释换行。
+AlignConsecutiveMacros: Consecutive
+AlignConsecutiveAssignments: Consecutive
+SortIncludes: Never
+ReflowComments: false

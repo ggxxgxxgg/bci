@@ -9,7 +9,7 @@
 #include <zephyr/bluetooth/uuid.h>
 #include <zephyr/data/json.h>
 #include <zephyr/logging/log.h>
-LOG_MODULE_DECLARE(rhs2116, LOG_LEVEL_INF);
+LOG_MODULE_REGISTER(rhs2116, LOG_LEVEL_INF);
 #if defined(CONFIG_MCUMGR_TRANSPORT_BT)
 #include <zephyr/mgmt/mcumgr/transport/smp_bt.h>
 #endif

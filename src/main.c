@@ -1,9 +1,8 @@
+#include "ble.h"
 #include "rhs2116.h"
 
 #include <zephyr/kernel.h>
 #include <zephyr/bluetooth/att.h>
-#include <zephyr/drivers/gpio.h>
-#include <zephyr/bluetooth/bluetooth.h>
 #include <zephyr/bluetooth/conn.h>
 #include <zephyr/bluetooth/gatt.h>
 #include <zephyr/bluetooth/hci.h>
@@ -17,14 +16,10 @@
 #include <zephyr/sys/byteorder.h>
 #include <zephyr/sys/printk.h>
 
-#include <errno.h>
 #include <stdio.h>
 #include <string.h>
 
 LOG_MODULE_REGISTER(main, LOG_LEVEL_INF);
-
-#define DEVICE_NAME     CONFIG_BT_DEVICE_NAME
-#define DEVICE_NAME_LEN (sizeof(DEVICE_NAME) - 1U)
 
 BUILD_ASSERT(EMG_PACKET_SIZE == 421U, "FAD3 notification must be 421 bytes");
 
@@ -34,10 +29,6 @@ static struct bt_uuid_16 resp_uuid    = BT_UUID_INIT_16(0xFAD2);
 static struct bt_uuid_16 data_uuid    = BT_UUID_INIT_16(0xFAD3);
 
 /* 订阅状态由蓝牙回调更新，采样线程和发送任务共同读取。 */
-static atomic_t emg_subscribed;
-static atomic_t ble_connected;
-/* Odd generations are active. Each start/stop invalidates old packets. */
-static atomic_t stream_generation;
 static atomic_t emg_config = ATOMIC_INIT(EMG_DEFAULT_SAMPLE_RATE_HZ | RHS2116_FLAG_UPDATE |
 				       RHS2116_FLAG_CLEAR_MONITOR | RHS2116_FLAG_DC);
 static atomic_t emg_filter = ATOMIC_INIT(EMG_DEFAULT_FILTER);
@@ -56,19 +47,7 @@ static atomic_t fad3_failed;
 static void send_emg_packet(struct k_work *work);
 K_WORK_DELAYABLE_DEFINE(emg_send_work, send_emg_packet);
 
-static const struct bt_data ad[] = {
-	BT_DATA_BYTES(BT_DATA_FLAGS, (BT_LE_AD_GENERAL | BT_LE_AD_NO_BREDR)),
-	BT_DATA_BYTES(BT_DATA_UUID16_ALL, 0xde, 0xfa),
-	BT_DATA(BT_DATA_NAME_COMPLETE, DEVICE_NAME, DEVICE_NAME_LEN),
-};
 
-/* 扫描响应在 OTA 构建中还包含 SMP 服务 UUID。 */
-static const struct bt_data sd[] = {
-	BT_DATA_BYTES(BT_DATA_UUID16_ALL, 0xde, 0xfa),
-#if defined(CONFIG_MCUMGR_TRANSPORT_BT)
-	BT_DATA_BYTES(BT_DATA_UUID128_ALL, SMP_BT_SVC_UUID_VAL),
-#endif
-};
 
 static ssize_t cmd_write_cb(struct bt_conn *conn, const struct bt_gatt_attr *attr,
 			    const void *buf, uint16_t len, uint16_t offset, uint8_t flags);
@@ -171,35 +150,13 @@ static void send_response(struct bt_conn *conn, int cmd, int req, bool success, 
 	(void)bt_gatt_notify(conn, RESP_ATTR, response, (uint16_t)len);
 }
 
-/* 通过切换代号的奇偶性启停数据流，旧代号的缓冲包随后会被丢弃。 */
-static void set_streaming(bool enabled)
-{
-	atomic_val_t generation = atomic_get(&stream_generation);
-
-	while ((bool)(generation & 1) != enabled) {
-		if (atomic_cas(&stream_generation, generation, generation + 1)) {
-			return;
-		}
-		generation = atomic_get(&stream_generation);
-	}
-}
-
-static void log_ble_link(struct bt_conn *conn)
-{
-	struct bt_conn_info info;
-
-	if (bt_conn_get_info(conn, &info) != 0 ||
-	    info.le.phy == NULL || info.le.data_len == NULL) {
-		return;
-	}
-
-	LOG_INF("BLE link: interval=%u us latency=%u TX PHY=%u RX PHY=%u LL TX=%u RX=%u MTU=%u",
-		info.le.interval_us, info.le.latency, info.le.phy->tx_phy, info.le.phy->rx_phy,
-		info.le.data_len->tx_max_len, info.le.data_len->rx_max_len, bt_gatt_get_mtu(conn));
-}
-
-static ssize_t cmd_write_cb(struct bt_conn *conn, const struct bt_gatt_attr *attr,
-			    const void *buf, uint16_t len, uint16_t offset, uint8_t flags)
+static ssize_t cmd_write_cb(
+	struct bt_conn *conn, 
+	const struct bt_gatt_attr *attr,
+	const void *buf, 
+	uint16_t len, 
+	uint16_t offset, 
+	uint8_t flags)
 {
 	char cmd_buffer[160];
 	struct fade_command request = {0};
@@ -292,7 +249,7 @@ static ssize_t cmd_write_cb(struct bt_conn *conn, const struct bt_gatt_attr *att
 			send_response(conn, 3, request.req, false,
 				      ",\"data\":\"\",\"error\":\"MTU too small\"");
 		} else {
-			log_ble_link(conn);
+			bt_log_link(conn);
 			set_streaming(true);
 			send_response(conn, 3, request.req, true, ",\"data\":\"\"");
 		}
@@ -590,170 +547,12 @@ static void send_emg_packet(struct k_work *work)
 K_THREAD_STACK_DEFINE(sampler_stack, 2048);
 static struct k_thread sampler_thread;
 
-static void mtu_exchange_cb(struct bt_conn *conn, uint8_t err,
-			    struct bt_gatt_exchange_params *params)
-{
-	ARG_UNUSED(params);
-	LOG_INF("MTU exchange %s: ATT MTU=%u", err == 0U ? "ok" : "failed",
-	       bt_gatt_get_mtu(conn));
-}
 
-static struct bt_gatt_exchange_params mtu_params = {
-	.func = mtu_exchange_cb,
-};
 
-static void log_link_rssi(struct bt_conn *conn)
-{
-	uint16_t handle;
-	struct net_buf *cmd;
-	struct net_buf *response;
-	struct bt_hci_cp_read_rssi *request;
 
-	if (bt_hci_get_conn_handle(conn, &handle) != 0) {
-		return;
-	}
-	cmd = bt_hci_cmd_alloc(K_NO_WAIT);
-	if (cmd == NULL) {
-		return;
-	}
-	request = net_buf_add(cmd, sizeof(*request));
-	request->handle = sys_cpu_to_le16(handle);
 
-	int err = bt_hci_cmd_send_sync(BT_HCI_OP_READ_RSSI, cmd, &response);
 
-	if (err == 0) {
-		const struct bt_hci_rp_read_rssi *rssi = (const void *)response->data;
 
-		LOG_INF("BLE link RSSI: %d dBm", (int)rssi->rssi);
-		net_buf_unref(response);
-	} else {
-		LOG_WRN("BLE link RSSI read failed (%d)", err);
-	}
-}
-
-static void update_link_data_length(struct bt_conn *conn, void *user_data)
-{
-	struct bt_conn_info info;
-
-	ARG_UNUSED(user_data);
-
-	if (bt_conn_get_info(conn, &info) != 0 || info.state != BT_CONN_STATE_CONNECTED) {
-		return;
-	}
-	log_ble_link(conn);
-	log_link_rssi(conn);
-	if (info.le.data_len != NULL && info.le.data_len->tx_max_len >= 251) {
-		return;
-	}
-
-	int err = bt_conn_le_data_len_update(conn, BT_LE_DATA_LEN_PARAM_MAX);
-
-	if (err != 0 && err != -EALREADY) {
-		LOG_WRN("Data length update failed (%d)", err);
-	}
-}
-
-static void negotiate_link(struct k_work *work)
-{
-	ARG_UNUSED(work);
-
-	bt_conn_foreach(BT_CONN_TYPE_LE, update_link_data_length, NULL);
-}
-
-K_WORK_DELAYABLE_DEFINE(negotiate_link_work, negotiate_link);
-
-static void link_phy_updated(struct bt_conn *conn, struct bt_conn_le_phy_info *info)
-{
-	ARG_UNUSED(info);
-	log_ble_link(conn);
-}
-
-static void link_data_len_updated(struct bt_conn *conn, struct bt_conn_le_data_len_info *info)
-{
-	ARG_UNUSED(info);
-	log_ble_link(conn);
-}
-
-static void link_params_updated(struct bt_conn *conn, uint16_t interval,
-				uint16_t latency, uint16_t timeout)
-{
-	ARG_UNUSED(interval);
-	ARG_UNUSED(latency);
-	ARG_UNUSED(timeout);
-	log_ble_link(conn);
-}
-
-static void connected(struct bt_conn *conn, uint8_t err)
-{
-	int ret;
-
-	if (err != 0U) {
-		LOG_ERR("connection failed (0x%02x)", err);
-		return;
-	}
-	atomic_set(&ble_connected, 1);
-	LOG_INF("connected");
-
-	/* Let the stack start feature/PHY exchange before the DLE request. */
-	k_work_reschedule(&negotiate_link_work, K_MSEC(500));
-
-	/* 连接后发起 ATT MTU 交换，为 421 字节的 FAD3 通知预留空间。 */
-	ret = bt_gatt_exchange_mtu(conn, &mtu_params);
-	if (ret != 0) {
-		LOG_WRN("MTU exchange request failed (%d)", ret);
-	}
-}
-
-static void advertise(struct k_work *work)
-{
-	struct k_work_delayable *restart = k_work_delayable_from_work(work);
-
-	if (atomic_get(&ble_connected)) {
-		return;
-	}
-
-	int err = bt_le_adv_start(BT_LE_ADV_CONN_FAST_1, ad, ARRAY_SIZE(ad), sd, ARRAY_SIZE(sd));
-
-	if (err == 0) {
-		LOG_INF("BLE advertising as %s", DEVICE_NAME);
-	} else if (err != -EALREADY) {
-		LOG_WRN("BLE advertising start failed (%d); retrying", err);
-		k_work_schedule(restart, K_SECONDS(1));
-	}
-}
-
-K_WORK_DELAYABLE_DEFINE(advertise_work, advertise);
-
-static void disconnected(struct bt_conn *conn, uint8_t reason)
-{
-	ARG_UNUSED(conn);
-
-	set_streaming(false);
-	atomic_set(&emg_subscribed, 0);
-	atomic_clear(&ble_connected);
-	k_work_cancel_delayable(&negotiate_link_work);
-	LOG_INF("Disconnected (0x%02x)", reason);
-
-	/* The connection slot may still be held when this callback runs. */
-	k_work_schedule(&advertise_work, K_MSEC(100));
-}
-
-static void recycled(void)
-{
-	/* The slot is available now, so bring a pending restart forward. */
-	k_work_reschedule(&advertise_work, K_NO_WAIT);
-}
-
-BT_CONN_CB_DEFINE(conn_callbacks) = {
-	.connected = connected,
-	.disconnected = disconnected,
-	.recycled = recycled,
-	.le_phy_updated = link_phy_updated,
-	.le_data_len_updated = link_data_len_updated,
-	.le_param_updated = link_params_updated,
-};
-
-/* 应用入口。先初始化采集芯片，再启用蓝牙并安排广播。 */
 int main(void)
 {
 #if defined(CONFIG_MCUBOOT_IMGTOOL_SIGN_VERSION)
@@ -764,7 +563,7 @@ int main(void)
 	rhs_ready = err == 0;
 	if (!rhs_ready) {
 		LOG_ERR("rhs2116 initialization failed (%d)", err);
-		return err;
+		// return err;
 	}
 
 	err = bt_enable(NULL);
@@ -779,6 +578,8 @@ int main(void)
 				K_NO_WAIT);
 	}
 
-	k_work_schedule(&advertise_work, K_NO_WAIT);
+	/* 启动一次 BLE 广播启动任务 */
+	// k_work_schedule(&advertise_work, K_NO_WAIT);
+	bt_start();
 	return 0;
 }
