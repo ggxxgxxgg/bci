@@ -1,14 +1,4 @@
-/*
- * nRF52833 FADE/FAD1/FAD2/FAD3 EMG peripheral.
- *
- * FAD1 receives JSON commands, FAD2 notifies JSON replies, and FAD3
- * notifies 421-byte packets of RHS2116 AC samples.
- *
- * Packet layout (big endian):
- *   0x02 | { uint64 tick_us, uint16 channel_count=16, uint16 ch[16] } x 10
- *
- */
-#include "driver_rhs2116_nrfx.h"
+#include "rhs2116.h"
 
 #include <zephyr/kernel.h>
 #include <zephyr/bluetooth/att.h>
@@ -25,40 +15,25 @@
 #endif
 #include <zephyr/sys/atomic.h>
 #include <zephyr/sys/byteorder.h>
+#include <zephyr/sys/printk.h>
 
 #include <errno.h>
 #include <stdio.h>
 #include <string.h>
 
-LOG_MODULE_REGISTER(fade_emg, LOG_LEVEL_INF);
+LOG_MODULE_REGISTER(main, LOG_LEVEL_INF);
 
 #define DEVICE_NAME     CONFIG_BT_DEVICE_NAME
 #define DEVICE_NAME_LEN (sizeof(DEVICE_NAME) - 1U)
 
-#define EMG_CHANNELS                 RHS2116_CHANNEL_COUNT
-#define EMG_SAMPLES_PER_NOTIFICATION 10U
-#define EMG_DEFAULT_SAMPLE_RATE_HZ   500U
-#define EMG_MIN_SAMPLE_RATE_HZ       100
-#define EMG_MAX_SAMPLE_RATE_HZ       2000
-#define EMG_PACKET_HEADER            0x02U
-#define EMG_RECORD_SIZE              (8U + 2U + EMG_CHANNELS * 2U)
-#define EMG_PACKET_SIZE                                                                    \
-	(1U + EMG_SAMPLES_PER_NOTIFICATION * EMG_RECORD_SIZE)
-#define LT3471_STARTUP_DELAY_MS 100
-#define EMG_RATE_MASK BIT_MASK(16)
-#define EMG_LOWER_MASK GENMASK(9, 0)
-#define EMG_UPPER_MASK GENMASK(24, 10)
-#define EMG_DSP_ENABLE BIT(25)
-#define EMG_DSP_CUTOFF_MASK GENMASK(29, 26)
-#define EMG_DEFAULT_FILTER (EMG_DSP_ENABLE | FIELD_PREP(EMG_DSP_CUTOFF_MASK, 10))
-
 BUILD_ASSERT(EMG_PACKET_SIZE == 421U, "FAD3 notification must be 421 bytes");
 
 static struct bt_uuid_16 service_uuid = BT_UUID_INIT_16(0xFADE);
-static struct bt_uuid_16 cmd_uuid = BT_UUID_INIT_16(0xFAD1);
-static struct bt_uuid_16 resp_uuid = BT_UUID_INIT_16(0xFAD2);
-static struct bt_uuid_16 data_uuid = BT_UUID_INIT_16(0xFAD3);
+static struct bt_uuid_16 cmd_uuid     = BT_UUID_INIT_16(0xFAD1);
+static struct bt_uuid_16 resp_uuid    = BT_UUID_INIT_16(0xFAD2);
+static struct bt_uuid_16 data_uuid    = BT_UUID_INIT_16(0xFAD3);
 
+/* 订阅状态由蓝牙回调更新，采样线程和发送任务共同读取。 */
 static atomic_t emg_subscribed;
 static atomic_t ble_connected;
 /* Odd generations are active. Each start/stop invalidates old packets. */
@@ -68,19 +43,12 @@ static atomic_t emg_config = ATOMIC_INIT(EMG_DEFAULT_SAMPLE_RATE_HZ | RHS2116_FL
 static atomic_t emg_filter = ATOMIC_INIT(EMG_DEFAULT_FILTER);
 static bool rhs_ready;
 
-static const struct gpio_dt_spec lt3471_en =
-	GPIO_DT_SPEC_GET(DT_PATH(zephyr_user), lt3471_en_gpios);
-static const struct gpio_dt_spec rhs2116_en =
-	GPIO_DT_SPEC_GET(DT_PATH(zephyr_user), rhs2116_en_gpios);
-static const struct gpio_dt_spec rhs2116_stim_en =
-	GPIO_DT_SPEC_GET(DT_PATH(zephyr_user), rhs2116_stim_en_gpios);
-static rhs2116_handle_t rhs;
-
 struct emg_packet {
 	atomic_val_t generation;
 	uint8_t bytes[EMG_PACKET_SIZE];
 };
 
+/* 采样线程把整包复制到队列，蓝牙工作任务从队列取包发送。 */
 K_MSGQ_DEFINE(emg_packets, sizeof(struct emg_packet), 12, 4);
 static atomic_t fad3_submitted;
 static atomic_t fad3_completed;
@@ -94,6 +62,7 @@ static const struct bt_data ad[] = {
 	BT_DATA(BT_DATA_NAME_COMPLETE, DEVICE_NAME, DEVICE_NAME_LEN),
 };
 
+/* 扫描响应在 OTA 构建中还包含 SMP 服务 UUID。 */
 static const struct bt_data sd[] = {
 	BT_DATA_BYTES(BT_DATA_UUID16_ALL, 0xde, 0xfa),
 #if defined(CONFIG_MCUMGR_TRANSPORT_BT)
@@ -105,6 +74,7 @@ static ssize_t cmd_write_cb(struct bt_conn *conn, const struct bt_gatt_attr *att
 			    const void *buf, uint16_t len, uint16_t offset, uint8_t flags);
 static void emg_ccc_changed(const struct bt_gatt_attr *attr, uint16_t value);
 
+/* FAD1 接收命令，FAD2 通知命令结果，FAD3 通知采集数据。 */
 BT_GATT_SERVICE_DEFINE(emg_svc,
 	BT_GATT_PRIMARY_SERVICE(&service_uuid.uuid),
 	BT_GATT_CHARACTERISTIC(&cmd_uuid.uuid,
@@ -157,6 +127,7 @@ enum fade_command_field {
 	FADE_FIELD_DSP_CUTOFF,
 };
 
+/* 描述 JSON 字段与 C 结构体成员的对应关系。 */
 static const struct json_obj_descr fade_command_descr[] = {
 	[FADE_FIELD_CMD] = JSON_OBJ_DESCR_PRIM(struct fade_command, cmd, JSON_TOK_NUMBER),
 	[FADE_FIELD_REQ] = JSON_OBJ_DESCR_PRIM(struct fade_command, req, JSON_TOK_NUMBER),
@@ -181,16 +152,7 @@ static const char *flag_as_json(uint32_t config, uint32_t flag)
 	return (config & flag) ? "true" : "false";
 }
 
-static int apply_emg_filter(uint32_t filter)
-{
-	/* Zero-encoded bandwidth fields retain the reference startup settings.
-	 * Explicit zero selects the endpoint of the reference lookup table.
-	 */
-	return rhs2116_configure_filter(&rhs, (int)FIELD_GET(EMG_LOWER_MASK, filter) - 1,
-				       (int)FIELD_GET(EMG_UPPER_MASK, filter) - 1,
-				       (filter & EMG_DSP_ENABLE) != 0,
-				       FIELD_GET(EMG_DSP_CUTOFF_MASK, filter));
-}
+
 
 static void send_response(struct bt_conn *conn, int cmd, int req, bool success, const char *extra)
 {
@@ -209,6 +171,7 @@ static void send_response(struct bt_conn *conn, int cmd, int req, bool success, 
 	(void)bt_gatt_notify(conn, RESP_ATTR, response, (uint16_t)len);
 }
 
+/* 通过切换代号的奇偶性启停数据流，旧代号的缓冲包随后会被丢弃。 */
 static void set_streaming(bool enabled)
 {
 	atomic_val_t generation = atomic_get(&stream_generation);
@@ -261,6 +224,7 @@ static ssize_t cmd_write_cb(struct bt_conn *conn, const struct bt_gatt_attr *att
 	}
 
 	switch (request.cmd) {
+	/* 只更新命令中出现的字段，由采样线程把新的滤波配置写入芯片。 */
 	case 8: {
 		char extra[40];
 		uint32_t config = atomic_get(&emg_config);
@@ -319,6 +283,7 @@ static ssize_t cmd_write_cb(struct bt_conn *conn, const struct bt_gatt_attr *att
 		send_response(conn, 8, request.req, true, extra);
 		break;
 	}
+	/* 开始采集前检查芯片是否就绪，以及 ATT MTU 能否容纳完整通知。 */
 	case 3:
 		if (!rhs_ready) {
 			send_response(conn, 3, request.req, false,
@@ -332,6 +297,7 @@ static ssize_t cmd_write_cb(struct bt_conn *conn, const struct bt_gatt_attr *att
 			send_response(conn, 3, request.req, true, ",\"data\":\"\"");
 		}
 		break;
+	/* 停止数据流。采样线程会在下一次定时器唤醒时看到新状态。 */
 	case 5:
 		set_streaming(false);
 		send_response(conn, 5, request.req, true, ",\"data\":\"\"");
@@ -340,6 +306,7 @@ static ssize_t cmd_write_cb(struct bt_conn *conn, const struct bt_gatt_attr *att
 		/* Keep req=4 for the existing host heartbeat. */
 		send_response(conn, 4, 4, true, ",\"data\":\"\"");
 		break;
+	/* 读取当前配置，同时保留上位机使用的 JSON 字符串字段。 */
 	case 7: {
 		char extra[192];
 		uint32_t config = atomic_get(&emg_config);
@@ -378,95 +345,13 @@ static void emg_ccc_changed(const struct bt_gatt_attr *attr, uint16_t value)
 	LOG_INF("FAD3 notifications %s", atomic_get(&emg_subscribed) ? "enabled" : "disabled");
 }
 
-static void log_rhs2116_rom(void)
-{
-	uint32_t commands[5];
-	uint32_t replies[ARRAY_SIZE(commands)];
-
-	for (size_t i = 0; i < ARRAY_SIZE(commands); ++i) {
-		commands[i] = rhs2116_cmd_read(RHS2116_REG_VENDOR_1 + i, 0);
-	}
-
-	int err = rhs2116_execute(&rhs, commands, replies, ARRAY_SIZE(commands));
-
-	if (err != 0) {
-		LOG_ERR("RHS2116 SPI ROM read failed (%d)", err);
-		return;
-	}
-
-	LOG_ERR("RHS2116 ROM 251-255: %08x %08x %08x %08x %08x",
-		replies[0], replies[1], replies[2], replies[3], replies[4]);
-}
-
-static int initialize_rhs2116(void)
-{
-	int err;
-
-	if (!gpio_is_ready_dt(&lt3471_en) || !gpio_is_ready_dt(&rhs2116_en) ||
-	    !gpio_is_ready_dt(&rhs2116_stim_en)) {
-		LOG_ERR("RHS2116 power or stimulation GPIO is not ready");
-		return -ENODEV;
-	}
-
-	err = gpio_pin_configure_dt(&rhs2116_stim_en, GPIO_OUTPUT_INACTIVE);
-	if (err != 0) {
-		LOG_ERR("RHS2116 STIM_EN GPIO configuration failed (%d)", err);
-		return err;
-	}
-	err = gpio_pin_configure_dt(&lt3471_en, GPIO_OUTPUT_INACTIVE);
-	if (err != 0) {
-		LOG_ERR("LT3471 EN GPIO configuration failed (%d)", err);
-		return err;
-	}
-	err = gpio_pin_configure_dt(&rhs2116_en, GPIO_OUTPUT_INACTIVE);
-	if (err != 0) {
-		LOG_ERR("RHS2116 VDD enable GPIO configuration failed (%d)", err);
-		return err;
-	}
-	err = rhs2116_nrfx_bind(&rhs);
-	if (err != 0) {
-		LOG_ERR("RHS2116 SPI bind failed (%d)", err);
-		return err;
-	}
-
-	err = gpio_pin_set_dt(&lt3471_en, 1);
-	if (err != 0) {
-		LOG_ERR("LT3471 enable failed (%d)", err);
-		return err;
-	}
-	k_sleep(K_MSEC(LT3471_STARTUP_DELAY_MS));
-
-	err = gpio_pin_set_dt(&rhs2116_en, 1);
-	if (err != 0) {
-		LOG_ERR("RHS2116 VDD enable failed (%d)", err);
-		return err;
-	}
-	LOG_INF("RHS2116 VDD enable asserted");
-	k_sleep(K_MSEC(10));
-
-	err = rhs2116_init(&rhs);
-	if (err != 0) {
-		log_rhs2116_rom();
-		return err;
-	}
-	err = rhs2116_write_register(&rhs, RHS2116_REG_ADC_BIAS, 0, 0x00c7);
-	if (err == 0) {
-		err = apply_emg_filter(EMG_DEFAULT_FILTER);
-	}
-	if (err != 0) {
-		LOG_ERR("RHS2116 startup filter configuration failed (%d)", err);
-		return err;
-	}
-
-	LOG_INF("LT3471 enabled, RHS2116 ready");
-	return 0;
-}
-
+/* 只有收到开始命令且上位机订阅了 FAD3，采样线程才读取数据。 */
 static bool stream_is_active(atomic_val_t generation)
 {
 	return (generation & 1) != 0 && atomic_get(&emg_subscribed) != 0;
 }
 
+/* 每次扫描生成一条大端记录：8 字节时间戳、2 字节通道数和 16 路 AC 值。 */
 static void encode_sample(uint8_t *record, uint64_t tick,
 			  const rhs2116_sample_t samples[EMG_CHANNELS])
 {
@@ -479,6 +364,7 @@ static void encode_sample(uint8_t *record, uint64_t tick,
 
 K_TIMER_DEFINE(emg_sample_timer, NULL, NULL);
 
+/* 将请求的采样周期取整到最接近的系统时钟节拍。 */
 static void start_sample_timer(uint32_t rate)
 {
 	k_timeout_t period = K_TICKS(DIV_ROUND_CLOSEST(CONFIG_SYS_CLOCK_TICKS_PER_SEC, rate));
@@ -529,6 +415,7 @@ static void sampler_thread_fn(void *p1, void *p2, void *p3)
 		}
 		bool rate_changed = requested_rate != rate;
 
+		/* 采样率变化时重启周期定时器，并从新的时间起点计算采样记录。 */
 		if (rate_changed) {
 			rate = requested_rate;
 			epoch_us = tick;
@@ -590,6 +477,7 @@ static void sampler_thread_fn(void *p1, void *p2, void *p3)
 		uint32_t start_cycle = k_cycle_get_32();
 		int err = 0;
 
+		/* 在采样线程里更新滤波寄存器，避免蓝牙回调与采样同时访问 SPI。 */
 		if (requested_filter != applied_filter) {
 			count = 0;
 			err = apply_emg_filter(requested_filter);
@@ -618,6 +506,7 @@ static void sampler_thread_fn(void *p1, void *p2, void *p3)
 		uint64_t sample_tick = epoch_us + DIV_ROUND_UP(sample_index * USEC_PER_SEC, rate);
 
 		encode_sample(&packet.bytes[1 + count * EMG_RECORD_SIZE], sample_tick, samples);
+		/* 凑满 10 条记录才入队。队列已满时丢弃这一包，让采样线程继续运行。 */
 		if (++count == EMG_SAMPLES_PER_NOTIFICATION) {
 			count = 0;
 			if (k_msgq_put(&emg_packets, &packet, K_NO_WAIT) == 0) {
@@ -633,6 +522,7 @@ static void sampler_thread_fn(void *p1, void *p2, void *p3)
 	}
 }
 
+/* 蓝牙通知的完成回调用于更新计数，并继续处理等待发送的包。 */
 static void fad3_sent(struct bt_conn *conn, void *user_data)
 {
 	ARG_UNUSED(conn);
@@ -652,6 +542,7 @@ static void send_emg_packet(struct k_work *work)
 	static bool failed;
 	atomic_val_t active = atomic_get(&stream_generation);
 
+	/* 先查看队首。蓝牙缓冲不足时留在队首，稍后重试。 */
 	if (k_msgq_peek(&emg_packets, &packet) != 0) {
 		return;
 	}
@@ -660,6 +551,7 @@ static void send_emg_packet(struct k_work *work)
 		sent = false;
 		failed = false;
 	}
+	/* 只发送属于当前采集配置的包，过期的包会在下方出队。 */
 	if (packet.generation == active && stream_is_active(active)) {
 		/* The system workqueue uses nonblocking ATT buffer allocation. */
 		struct bt_gatt_notify_params params = {
@@ -805,6 +697,7 @@ static void connected(struct bt_conn *conn, uint8_t err)
 	/* Let the stack start feature/PHY exchange before the DLE request. */
 	k_work_reschedule(&negotiate_link_work, K_MSEC(500));
 
+	/* 连接后发起 ATT MTU 交换，为 421 字节的 FAD3 通知预留空间。 */
 	ret = bt_gatt_exchange_mtu(conn, &mtu_params);
 	if (ret != 0) {
 		LOG_WRN("MTU exchange request failed (%d)", ret);
@@ -860,13 +753,18 @@ BT_CONN_CB_DEFINE(conn_callbacks) = {
 	.le_param_updated = link_params_updated,
 };
 
+/* 应用入口。先初始化采集芯片，再启用蓝牙并安排广播。 */
 int main(void)
 {
-	int err = initialize_rhs2116();
+#if defined(CONFIG_MCUBOOT_IMGTOOL_SIGN_VERSION)
+	printk("bci firmware version: %s\n", CONFIG_MCUBOOT_IMGTOOL_SIGN_VERSION);
+#endif
 
+	int err = init_rhs2116();
 	rhs_ready = err == 0;
 	if (!rhs_ready) {
-		LOG_ERR("RHS2116 initialization failed (%d)", err);
+		LOG_ERR("rhs2116 initialization failed (%d)", err);
+		return err;
 	}
 
 	err = bt_enable(NULL);

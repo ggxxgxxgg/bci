@@ -11,3 +11,8 @@
 	k32src = "rc";
 	k32src-accuracy-ppm = <500>;
 };
+
+/* The DK UART0 RX pin is wired to LT3471_EN on this board. */
+&uart0 {
+	status = "disabled";
+};

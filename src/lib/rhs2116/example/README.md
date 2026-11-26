@@ -8,7 +8,7 @@
 
 [使用指南](../doc/使用指南.md) 提供供电、接线和排查步骤。示例使用 DK 的 SPI3 默认 Arduino 引脚，片选为 D10。使用其他接线时修改 [板级 overlay](boards/nrf52833dk_nrf52833.overlay)。
 
-在已配置 Zephyr SDK 的终端里，先用 `realpath` 取工程的绝对路径，再进入自己的 west 工作区。例如，下方第一行在 blinky 工程根目录执行，第二行换成你的 west 工作区。
+在已配置 Zephyr SDK 的终端里，先用 `realpath` 取工程的绝对路径，再进入自己的 west 工作区。例如，下方第一行在 bci 工程根目录执行，第二行换成你的 west 工作区。
 
 ```sh
 APP="$(realpath src/lib/rhs2116/example)"

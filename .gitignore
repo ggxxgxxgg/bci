@@ -5,4 +5,7 @@
 # build
 /build*/
 
+# Local OTA signing keys
+/key/
+
 /doc/BCI-Slave-nRF52-main

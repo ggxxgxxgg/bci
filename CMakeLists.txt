@@ -2,15 +2,20 @@
 
 cmake_minimum_required(VERSION 3.20.0)
 find_package(Zephyr REQUIRED HINTS $ENV{ZEPHYR_BASE})
-project(blinky)
+project(bci)
 
 if(CONFIG_MCUMGR_TRANSPORT_BT)
   if(NOT CONFIG_BOOTLOADER_MCUBOOT OR NOT CONFIG_MCUBOOT_SIGNATURE_KEY_FILE)
-    message(FATAL_ERROR "BLE OTA requires MCUboot and a private signing key. See README.rst.")
+    message(FATAL_ERROR "BLE OTA requires MCUboot and a private signing key. See README.md.")
   endif()
 endif()
 
-target_sources(app PRIVATE src/main.c)
+target_sources(app 
+  PRIVATE 
+  src/main.c
+  src/app/rhs2116.c
+)
+target_include_directories(app PRIVATE src/app)
 
 target_sources(app PRIVATE src/lib/rhs2116/src/driver_rhs2116.c)
 target_include_directories(app PRIVATE src/lib/rhs2116/src)
