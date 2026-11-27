@@ -47,8 +47,6 @@ static atomic_t fad3_failed;
 static void send_emg_packet(struct k_work *work);
 K_WORK_DELAYABLE_DEFINE(emg_send_work, send_emg_packet);
 
-
-
 static ssize_t cmd_write_cb(struct bt_conn *conn, const struct bt_gatt_attr *attr,
 			    const void *buf, uint16_t len, uint16_t offset, uint8_t flags);
 static void emg_ccc_changed(const struct bt_gatt_attr *attr, uint16_t value);
@@ -130,8 +128,6 @@ static const char *flag_as_json(uint32_t config, uint32_t flag)
 {
 	return (config & flag) ? "true" : "false";
 }
-
-
 
 static void send_response(struct bt_conn *conn, int cmd, int req, bool success, const char *extra)
 {
@@ -336,15 +332,16 @@ static void sampler_thread_fn(void *p1, void *p2, void *p3)
 	uint64_t epoch_us = k_ticks_to_us_floor64(k_uptime_ticks());
 	uint64_t sample_index = 0;
 	uint64_t stats_start = epoch_us;
+	
 	uint32_t config = atomic_get(&emg_config);
 	uint32_t applied_filter = EMG_DEFAULT_FILTER;
 	uint32_t rate = config & EMG_RATE_MASK;
-	size_t count = 0;
+	size_t   count = 0;
 	uint32_t scans = 0;
 	uint32_t missed_periods = 0;
 	uint32_t spi_errors = 0;
 	uint32_t queue_drops = 0;
-	uint32_t longest_scan_us = 0;
+	uint32_t the_longest_scan_us = 0;
 	atomic_val_t last_submitted = atomic_get(&fad3_submitted);
 	atomic_val_t last_completed = atomic_get(&fad3_completed);
 	atomic_val_t last_failed = atomic_get(&fad3_failed);
@@ -358,73 +355,84 @@ static void sampler_thread_fn(void *p1, void *p2, void *p3)
 
 	start_sample_timer(rate);
 	for (;;) {
-		/* The timer wakes this thread. SPI and packet assembly run in thread context. */
-		uint32_t expirations = k_timer_status_sync(&emg_sample_timer);
-		uint64_t tick = k_ticks_to_us_floor64(k_uptime_ticks());
-		atomic_val_t generation = atomic_get(&stream_generation);
-		uint32_t requested_config = atomic_get(&emg_config);
-		uint32_t requested_filter = atomic_get(&emg_filter);
-		uint32_t requested_rate = requested_config & EMG_RATE_MASK;
+		uint32_t expirations      = k_timer_status_sync(&emg_sample_timer); /* 阻塞等待定时器，返回值是定时器到期次数 */
+		uint64_t tick_to_us       = k_ticks_to_us_floor64(k_uptime_ticks());      /* 得到当前时间戳us*/
+		atomic_val_t generation   = atomic_get(&stream_generation);
+		
+		/* 读取配置参数 */
+		uint32_t emg_config_req = atomic_get(&emg_config);
+		uint32_t emg_filter_req = atomic_get(&emg_filter);
+		uint32_t requested_rate = emg_config_req & EMG_RATE_MASK;
 
-		if (requested_config != config) {
-			config = requested_config;
+		bool rate_changed = (requested_rate != rate);
+
+		/* 配置参数更新 */
+		if (emg_config_req != config) {
+			config = emg_config_req;
 			count = 0;
 		}
-		bool rate_changed = requested_rate != rate;
 
-		/* 采样率变化时重启周期定时器，并从新的时间起点计算采样记录。 */
+		/* 采样率变化时重启周期定时器，并从新的时间起点计算采样记录 */
 		if (rate_changed) {
-			rate = requested_rate;
-			epoch_us = tick;
+			rate         = requested_rate;
+			epoch_us     = tick_to_us;
 			sample_index = 0;
 			start_sample_timer(rate);
 		} else {
 			sample_index += expirations;
 		}
+
 		uint32_t skipped = expirations - 1;
+
+		/* 识别当前正在组装的数据包是否属于旧一轮采集 */
 		if (generation != packet.generation) {
 			packet.generation = generation;
-			epoch_us = tick;
+			epoch_us = tick_to_us;
 			sample_index = 0;
 			count = 0;
 			missed = false;
 			spi_error = false;
 			queue_full = false;
 		}
+
+		/* 采样率刚改变，或当前数据流未激活时，本轮先不采样 */
 		if (rate_changed || !stream_is_active(generation)) {
 			count = 0;
-			stats_start = tick;
+			stats_start = tick_to_us;
 			scans = 0;
 			missed_periods = 0;
 			spi_errors = 0;
 			queue_drops = 0;
-			longest_scan_us = 0;
+			the_longest_scan_us = 0;
 			last_submitted = atomic_get(&fad3_submitted);
 			last_completed = atomic_get(&fad3_completed);
-			last_failed = atomic_get(&fad3_failed);
+			last_failed    = atomic_get(&fad3_failed);
 			continue;
 		}
-		if (tick - stats_start >= USEC_PER_SEC) {
+
+		/* 打印统计信息 */
+		if (tick_to_us - stats_start >= USEC_PER_SEC) {
 			atomic_val_t submitted = atomic_get(&fad3_submitted);
 			atomic_val_t completed = atomic_get(&fad3_completed);
 			atomic_val_t failed = atomic_get(&fad3_failed);
-			unsigned int elapsed_ms = (tick - stats_start) / USEC_PER_MSEC;
+			unsigned int elapsed_ms = (tick_to_us - stats_start) / USEC_PER_MSEC;
 
 			LOG_INF("EMG %u ms: scans=%u missed=%u SPI errors=%u max scan=%u us; FAD3 queued=%u done=%u dropped=%u submit errors=%u",
-				elapsed_ms, scans, missed_periods, spi_errors, longest_scan_us,
+				elapsed_ms, scans, missed_periods, spi_errors, the_longest_scan_us,
 				(unsigned int)(submitted - last_submitted),
 				(unsigned int)(completed - last_completed), queue_drops,
 				(unsigned int)(failed - last_failed));
-			stats_start = tick;
+			stats_start = tick_to_us;
 			scans = 0;
 			missed_periods = 0;
 			spi_errors = 0;
 			queue_drops = 0;
-			longest_scan_us = 0;
+			the_longest_scan_us = 0;
 			last_submitted = submitted;
 			last_completed = completed;
 			last_failed = failed;
 		}
+
 		missed_periods += skipped;
 		if (skipped != 0 && !missed) {
 			LOG_WRN("RHS2116 sampling missed at least one period");
@@ -435,17 +443,17 @@ static void sampler_thread_fn(void *p1, void *p2, void *p3)
 		int err = 0;
 
 		/* 在采样线程里更新滤波寄存器，避免蓝牙回调与采样同时访问 SPI。 */
-		if (requested_filter != applied_filter) {
+		if (emg_filter_req != applied_filter) {
 			count = 0;
-			err = apply_emg_filter(requested_filter);
-			applied_filter = err == 0 ? requested_filter : UINT32_MAX;
+			err = apply_emg_filter(emg_filter_req);
+			applied_filter = err == 0 ? emg_filter_req : UINT32_MAX;
 		}
 		if (err == 0) {
 			err = rhs2116_read_channels_flags(&rhs, config & ~EMG_RATE_MASK, samples);
 		}
-		uint32_t scan_us = k_cyc_to_us_ceil32(k_cycle_get_32() - start_cycle);
-
-		longest_scan_us = MAX(longest_scan_us, scan_us);
+		uint32_t elapsed_us = k_cyc_to_us_ceil32(k_cycle_get_32() - start_cycle);
+		
+		the_longest_scan_us = MAX(the_longest_scan_us, elapsed_us);
 
 		if (err != 0) {
 			++spi_errors;
@@ -462,10 +470,13 @@ static void sampler_thread_fn(void *p1, void *p2, void *p3)
 		 */
 		uint64_t sample_tick = epoch_us + DIV_ROUND_UP(sample_index * USEC_PER_SEC, rate);
 
+		/* 填入数据 */
 		encode_sample(&packet.bytes[1 + count * EMG_RECORD_SIZE], sample_tick, samples);
+		
 		/* 凑满 10 条记录才入队。队列已满时丢弃这一包，让采样线程继续运行。 */
 		if (++count == EMG_SAMPLES_PER_NOTIFICATION) {
 			count = 0;
+
 			if (k_msgq_put(&emg_packets, &packet, K_NO_WAIT) == 0) {
 				k_work_schedule(&emg_send_work, K_NO_WAIT);
 			} else {
@@ -547,12 +558,6 @@ static void send_emg_packet(struct k_work *work)
 K_THREAD_STACK_DEFINE(sampler_stack, 2048);
 static struct k_thread sampler_thread;
 
-
-
-
-
-
-
 int main(void)
 {
 #if defined(CONFIG_MCUBOOT_IMGTOOL_SIGN_VERSION)
@@ -566,11 +571,7 @@ int main(void)
 		// return err;
 	}
 
-	err = bt_enable(NULL);
-	if (err != 0) {
-		LOG_ERR("Bluetooth init failed (%d)", err);
-		return err;
-	}
+	app_bt_init();
 
 	if (rhs_ready) {
 		k_thread_create(&sampler_thread, sampler_stack, K_THREAD_STACK_SIZEOF(sampler_stack),
@@ -579,7 +580,6 @@ int main(void)
 	}
 
 	/* 启动一次 BLE 广播启动任务 */
-	// k_work_schedule(&advertise_work, K_NO_WAIT);
-	bt_start();
+	app_bt_ad_start();
 	return 0;
 }

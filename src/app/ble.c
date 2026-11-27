@@ -19,8 +19,8 @@
 
 LOG_MODULE_REGISTER(ble, LOG_LEVEL_INF);
 
-#define DEVICE_NAME     CONFIG_BT_DEVICE_NAME
-#define DEVICE_NAME_LEN (sizeof(DEVICE_NAME) - 1U)
+#define BT_NAME     CONFIG_BT_DEVICE_NAME
+#define BT_NAME_LEN (sizeof(BT_NAME) - 1U)
 
 static void bt_connected(struct bt_conn *conn, uint8_t err);
 static void bt_advertise(struct k_work *work);
@@ -56,7 +56,7 @@ BT_CONN_CB_DEFINE(bt_conn_callbacks) = {
 static const struct bt_data ad[] = {
 	BT_DATA_BYTES(BT_DATA_FLAGS,      (BT_LE_AD_GENERAL | BT_LE_AD_NO_BREDR)),
 	BT_DATA_BYTES(BT_DATA_UUID16_ALL, 0xde,    0xfa),
-	BT_DATA(BT_DATA_NAME_COMPLETE,    DEVICE_NAME, DEVICE_NAME_LEN),
+	BT_DATA(BT_DATA_NAME_COMPLETE,    BT_NAME, BT_NAME_LEN),
 };
 static const struct bt_data sd[] = {
 	BT_DATA_BYTES(BT_DATA_UUID16_ALL, 0xde, 0xfa),
@@ -66,7 +66,7 @@ static const struct bt_data sd[] = {
 };
 // clang-format on
 
-static atomic_t ble_connected;
+static atomic_t ble_connected; /* 蓝牙连接标志 */
 atomic_t stream_generation;
 atomic_t emg_subscribed;
 
@@ -79,6 +79,27 @@ static void bt_mtu_exchange_cb(struct bt_conn *conn,
     struct bt_gatt_exchange_params *params) {
 	ARG_UNUSED(params);
 	LOG_INF("MTU exchange %s: ATT MTU=%u", err == 0U ? "ok" : "failed", bt_gatt_get_mtu(conn));
+}
+
+static void bt_advertise(struct k_work *work) {
+	struct k_work_delayable *restart = k_work_delayable_from_work(work);
+
+	/* 如果已经连接 */
+	if (atomic_get(&ble_connected)) {
+		LOG_INF("already connected");
+		return;
+	}
+
+	/* 启动广播 */
+	int err = bt_le_adv_start(BT_LE_ADV_CONN_FAST_1, ad, ARRAY_SIZE(ad), sd, ARRAY_SIZE(sd));
+	if (err == 0) {
+		LOG_INF("advertising as %s", BT_NAME);
+	} else if (err != -EALREADY) {
+		int delay_s = 1;
+		LOG_WRN("advertising start failed (%d); retrying after: %d", err, delay_s);
+		/* 出错后1秒后重试 */
+		k_work_schedule(restart, K_SECONDS(delay_s));
+	}
 }
 
 static void bt_connected(struct bt_conn *conn, uint8_t err) {
@@ -103,23 +124,7 @@ static void bt_connected(struct bt_conn *conn, uint8_t err) {
 	}
 }
 
-static void bt_advertise(struct k_work *work) {
-	struct k_work_delayable *restart = k_work_delayable_from_work(work);
-
-	if (atomic_get(&ble_connected)) {
-		return;
-	}
-
-	int err = bt_le_adv_start(BT_LE_ADV_CONN_FAST_1, ad, ARRAY_SIZE(ad), sd, ARRAY_SIZE(sd));
-
-	if (err == 0) {
-		LOG_INF("BLE advertising as %s", DEVICE_NAME);
-	} else if (err != -EALREADY) {
-		LOG_WRN("BLE advertising start failed (%d); retrying", err);
-		k_work_schedule(restart, K_SECONDS(1));
-	}
-}
-
+/* 蓝牙断线回调 */
 static void bt_disconnected(struct bt_conn *conn, uint8_t reason) {
 	ARG_UNUSED(conn);
 
@@ -129,12 +134,13 @@ static void bt_disconnected(struct bt_conn *conn, uint8_t reason) {
 	k_work_cancel_delayable(&bt_link_negotiate_work);
 	LOG_INF("Disconnected (0x%02x)", reason);
 
-	/* The connection slot may still be held when this callback runs. */
+	/* 连接槽此时可能尚未真正释放，稍微等待再广播 */
 	k_work_schedule(&bt_advertise_work, K_MSEC(100));
 }
 
+/* 蓝牙连接槽完全释放后的回调 */
 static void bt_recycled(void) {
-	/* The slot is available now, so bring a pending restart forward. */
+	/* 重新开始广播 */
 	k_work_reschedule(&bt_advertise_work, K_NO_WAIT);
 }
 
@@ -235,7 +241,19 @@ void bt_log_link_rssi(struct bt_conn *conn) {
 	}
 }
 
-void bt_start() {
+int app_bt_init(){
+	int err = -1;
+
+	err = bt_enable(NULL);
+	if (err != 0) {
+		LOG_ERR("init failed (%d)", err);
+		return err;
+	}
+
+	return 0;
+}
+
+void app_bt_ad_start() {
 	k_work_schedule(&bt_advertise_work, K_NO_WAIT);
 }
 
