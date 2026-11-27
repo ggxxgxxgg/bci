@@ -21,6 +21,8 @@
 
 LOG_MODULE_REGISTER(main, LOG_LEVEL_INF);
 
+#define BCI_MOCK_RHS2116 1
+
 BUILD_ASSERT(EMG_PACKET_SIZE == 421U, "FAD3 notification must be 421 bytes");
 
 static struct bt_uuid_16 service_uuid = BT_UUID_INIT_16(0xFADE);
@@ -238,7 +240,7 @@ static ssize_t cmd_write_cb(
 	}
 	/* 开始采集前检查芯片是否就绪，以及 ATT MTU 能否容纳完整通知。 */
 	case 3:
-		if (!rhs_ready) {
+		if (!rhs_ready && !BCI_MOCK_RHS2116) {
 			send_response(conn, 3, request.req, false,
 				      ",\"data\":\"\",\"error\":\"RHS2116 unavailable\"");
 		} else if (bt_gatt_get_mtu(conn) < EMG_PACKET_SIZE + 3U) {
@@ -305,15 +307,31 @@ static bool stream_is_active(atomic_val_t generation)
 }
 
 /* 每次扫描生成一条大端记录：8 字节时间戳、2 字节通道数和 16 路 AC 值。 */
-static void encode_sample(uint8_t *record, uint64_t tick,
-			  const rhs2116_sample_t samples[EMG_CHANNELS])
+static void encode_sample(
+	uint8_t *record, 
+	uint64_t us, 
+	const rhs2116_sample_t samples[EMG_CHANNELS])
 {
-	sys_put_be64(tick, record);
+	sys_put_be64(us, record);
 	sys_put_be16(EMG_CHANNELS, record + 8);
 	for (size_t ch = 0; ch < EMG_CHANNELS; ++ch) {
 		sys_put_be16(samples[ch].ac, record + 10 + 2 * ch);
 	}
 }
+
+#if BCI_MOCK_RHS2116
+static void fill_mock_samples(uint64_t sample_index,
+			      rhs2116_sample_t samples[EMG_CHANNELS])
+{
+	for (size_t ch = 0; ch < EMG_CHANNELS; ++ch) {
+		uint32_t phase = (uint32_t)((sample_index + ch * 7U) % 100U);
+		uint32_t triangle = phase < 50U ? phase : 100U - phase;
+
+		samples[ch].ac = (uint16_t)(ch * 2048U + triangle * 32U);
+		samples[ch].dc = 0U;
+	}
+}
+#endif
 
 K_TIMER_DEFINE(emg_sample_timer, NULL, NULL);
 
@@ -329,9 +347,10 @@ static void sampler_thread_fn(void *p1, void *p2, void *p3)
 {
 	struct emg_packet packet = {.bytes = {EMG_PACKET_HEADER}};
 	rhs2116_sample_t samples[EMG_CHANNELS];
-	uint64_t epoch_us = k_ticks_to_us_floor64(k_uptime_ticks());
+
+	uint64_t sample_epoch_us = k_ticks_to_us_floor64(k_uptime_ticks());
+	uint64_t start_us = 0;
 	uint64_t sample_index = 0;
-	uint64_t stats_start = epoch_us;
 	
 	uint32_t config = atomic_get(&emg_config);
 	uint32_t applied_filter = EMG_DEFAULT_FILTER;
@@ -354,9 +373,11 @@ static void sampler_thread_fn(void *p1, void *p2, void *p3)
 	ARG_UNUSED(p3);
 
 	start_sample_timer(rate);
+	start_us = k_ticks_to_us_floor64(k_uptime_ticks());
 	for (;;) {
+		int err = 0;
 		uint32_t expirations      = k_timer_status_sync(&emg_sample_timer); /* 阻塞等待定时器，返回值是定时器到期次数 */
-		uint64_t tick_to_us       = k_ticks_to_us_floor64(k_uptime_ticks());      /* 得到当前时间戳us*/
+		uint64_t current_us       = k_ticks_to_us_floor64(k_uptime_ticks());      /* 得到当前时间戳us*/
 		atomic_val_t generation   = atomic_get(&stream_generation);
 		
 		/* 读取配置参数 */
@@ -374,9 +395,9 @@ static void sampler_thread_fn(void *p1, void *p2, void *p3)
 
 		/* 采样率变化时重启周期定时器，并从新的时间起点计算采样记录 */
 		if (rate_changed) {
-			rate         = requested_rate;
-			epoch_us     = tick_to_us;
-			sample_index = 0;
+			rate            = requested_rate;
+			sample_epoch_us = current_us;
+			sample_index    = 0;
 			start_sample_timer(rate);
 		} else {
 			sample_index += expirations;
@@ -387,7 +408,7 @@ static void sampler_thread_fn(void *p1, void *p2, void *p3)
 		/* 识别当前正在组装的数据包是否属于旧一轮采集 */
 		if (generation != packet.generation) {
 			packet.generation = generation;
-			epoch_us = tick_to_us;
+			sample_epoch_us = current_us;
 			sample_index = 0;
 			count = 0;
 			missed = false;
@@ -398,7 +419,7 @@ static void sampler_thread_fn(void *p1, void *p2, void *p3)
 		/* 采样率刚改变，或当前数据流未激活时，本轮先不采样 */
 		if (rate_changed || !stream_is_active(generation)) {
 			count = 0;
-			stats_start = tick_to_us;
+			start_us = current_us;
 			scans = 0;
 			missed_periods = 0;
 			spi_errors = 0;
@@ -411,18 +432,18 @@ static void sampler_thread_fn(void *p1, void *p2, void *p3)
 		}
 
 		/* 打印统计信息 */
-		if (tick_to_us - stats_start >= USEC_PER_SEC) {
+		if (current_us - start_us >= USEC_PER_SEC) {
 			atomic_val_t submitted = atomic_get(&fad3_submitted);
 			atomic_val_t completed = atomic_get(&fad3_completed);
 			atomic_val_t failed = atomic_get(&fad3_failed);
-			unsigned int elapsed_ms = (tick_to_us - stats_start) / USEC_PER_MSEC;
+			unsigned int elapsed_ms = (current_us - start_us) / USEC_PER_MSEC;
 
 			LOG_INF("EMG %u ms: scans=%u missed=%u SPI errors=%u max scan=%u us; FAD3 queued=%u done=%u dropped=%u submit errors=%u",
 				elapsed_ms, scans, missed_periods, spi_errors, the_longest_scan_us,
 				(unsigned int)(submitted - last_submitted),
 				(unsigned int)(completed - last_completed), queue_drops,
 				(unsigned int)(failed - last_failed));
-			stats_start = tick_to_us;
+			start_us = current_us;
 			scans = 0;
 			missed_periods = 0;
 			spi_errors = 0;
@@ -439,21 +460,28 @@ static void sampler_thread_fn(void *p1, void *p2, void *p3)
 			missed = true;
 		}
 
-		uint32_t start_cycle = k_cycle_get_32();
-		int err = 0;
-
+		uint32_t sample_start_tick = k_cycle_get_32();
 		/* 在采样线程里更新滤波寄存器，避免蓝牙回调与采样同时访问 SPI。 */
 		if (emg_filter_req != applied_filter) {
 			count = 0;
+#if BCI_MOCK_RHS2116
+			applied_filter = emg_filter_req;
+#else
 			err = apply_emg_filter(emg_filter_req);
 			applied_filter = err == 0 ? emg_filter_req : UINT32_MAX;
+#endif
 		}
 		if (err == 0) {
+#if BCI_MOCK_RHS2116
+			fill_mock_samples(sample_index, samples);
+#else
 			err = rhs2116_read_channels_flags(&rhs, config & ~EMG_RATE_MASK, samples);
+#endif
 		}
-		uint32_t elapsed_us = k_cyc_to_us_ceil32(k_cycle_get_32() - start_cycle);
+		uint32_t sample_elapsed_us = k_cyc_to_us_ceil32(k_cycle_get_32() - sample_start_tick);
 		
-		the_longest_scan_us = MAX(the_longest_scan_us, elapsed_us);
+		/* 记录最大采样时间 */
+		the_longest_scan_us = MAX(the_longest_scan_us, sample_elapsed_us);
 
 		if (err != 0) {
 			++spi_errors;
@@ -465,13 +493,11 @@ static void sampler_thread_fn(void *p1, void *p2, void *p3)
 		}
 		++scans;
 
-		/* Encode the selected slot, including skipped slots, so wake-up
-		 * jitter does not change the timestamps' sample grid.
-		 */
-		uint64_t sample_tick = epoch_us + DIV_ROUND_UP(sample_index * USEC_PER_SEC, rate);
+		/*  记录采样的tick */
+		uint64_t current_sample_us = sample_epoch_us + DIV_ROUND_UP(sample_index * USEC_PER_SEC, rate);
 
 		/* 填入数据 */
-		encode_sample(&packet.bytes[1 + count * EMG_RECORD_SIZE], sample_tick, samples);
+		encode_sample(&packet.bytes[1 + count * EMG_RECORD_SIZE], current_sample_us, samples);
 		
 		/* 凑满 10 条记录才入队。队列已满时丢弃这一包，让采样线程继续运行。 */
 		if (++count == EMG_SAMPLES_PER_NOTIFICATION) {
@@ -564,16 +590,19 @@ int main(void)
 	printk("bci firmware version: %s\n", CONFIG_MCUBOOT_IMGTOOL_SIGN_VERSION);
 #endif
 
+#if BCI_MOCK_RHS2116
+	LOG_WRN("RHS2116 mock data enabled");
+#else
 	int err = init_rhs2116();
 	rhs_ready = err == 0;
 	if (!rhs_ready) {
 		LOG_ERR("rhs2116 initialization failed (%d)", err);
-		// return err;
 	}
+#endif
 
 	app_bt_init();
 
-	if (rhs_ready) {
+	if (rhs_ready || BCI_MOCK_RHS2116) {
 		k_thread_create(&sampler_thread, sampler_stack, K_THREAD_STACK_SIZEOF(sampler_stack),
 				sampler_thread_fn, NULL, NULL, NULL, K_PRIO_PREEMPT(5), 0,
 				K_NO_WAIT);
