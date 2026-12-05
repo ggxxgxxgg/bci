@@ -15,6 +15,8 @@ target_sources(app
   src/main.c
   src/app/ble.c
   src/app/rhs2116.c
+  src/task/task_bt.c
+  src/task/task_sample.c
 )
 target_include_directories(app PRIVATE src/app)
 

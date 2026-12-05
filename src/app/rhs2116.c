@@ -85,7 +85,7 @@ int init_rhs2116(void)
 	}
 	err = rhs2116_write_register(&rhs, RHS2116_REG_ADC_BIAS, 0, 0x00c7);
 	if (err == 0) {
-		err = apply_emg_filter(EMG_DEFAULT_FILTER);
+		err = rhs2116_set_filter(EMG_DEFAULT_FILTER);
 	}
 	if (err != 0) {
 		LOG_ERR("RHS2116 startup filter configuration failed (%d)", err);
@@ -116,7 +116,7 @@ void log_rhs2116_rom(void)
 		replies[0], replies[1], replies[2], replies[3], replies[4]);
 }
 
-int apply_emg_filter(uint32_t filter)
+int rhs2116_set_filter(uint32_t filter)
 {
 	/* Zero-encoded bandwidth fields retain the reference startup settings.
 	 * Explicit zero selects the endpoint of the reference lookup table.

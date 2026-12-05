@@ -67,8 +67,18 @@ static const struct bt_data sd[] = {
 // clang-format on
 
 static atomic_t ble_connected; /* 蓝牙连接标志 */
-atomic_t stream_generation;
-atomic_t emg_subscribed;
+
+atomic_val_t hal_bt_get_is_connected(void){
+	return atomic_get(&ble_connected);
+}
+
+__attribute__((weak)) void user_bt_connected_cb(void){
+
+}
+
+__attribute__((weak)) void user_bt_disconnected_cb(void){
+	
+}
 
 static struct bt_gatt_exchange_params bt_mtu_params = {
     .func = bt_mtu_exchange_cb,
@@ -128,9 +138,8 @@ static void bt_connected(struct bt_conn *conn, uint8_t err) {
 static void bt_disconnected(struct bt_conn *conn, uint8_t reason) {
 	ARG_UNUSED(conn);
 
-	set_streaming(false);
-	atomic_clear(&emg_subscribed);
 	atomic_clear(&ble_connected);
+
 	k_work_cancel_delayable(&bt_link_negotiate_work);
 	LOG_INF("Disconnected (0x%02x)", reason);
 
@@ -203,7 +212,7 @@ void bt_log_link(struct bt_conn *conn) {
 		return;
 	}
 
-	LOG_INF("BLE link: \t\ninterval=%u us \t\nlatency=%u \t\nTX PHY=%u RX PHY=%u LL TX=%u RX=%u MTU=%u",
+	LOG_INF("BLE link: interval=%uus latency=%u TX PHY=%u RX PHY=%u LL TX=%u RX=%u MTU=%u",
 	    info.le.interval_us,
 	    info.le.latency,
 	    info.le.phy->tx_phy,
@@ -255,16 +264,4 @@ int app_bt_init(){
 
 void app_bt_ad_start() {
 	k_work_schedule(&bt_advertise_work, K_NO_WAIT);
-}
-
-/* 通过切换代号的奇偶性启停数据流，旧代号的缓冲包随后会被丢弃。 */
-void set_streaming(bool enabled) {
-	atomic_val_t generation = atomic_get(&stream_generation);
-
-	while ((bool)(generation & 1) != enabled) {
-		if (atomic_cas(&stream_generation, generation, generation + 1)) {
-			return;
-		}
-		generation = atomic_get(&stream_generation);
-	}
 }
