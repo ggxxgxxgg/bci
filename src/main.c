@@ -41,7 +41,8 @@ int main(void)
 	}
 #endif
 	
-	LOG_INF("emg_packet_t size: %d",sizeof(emg_packet_t));
+	// LOG_INF("emg_packet_t size: %d",sizeof(emg_packet_t));
+	
 	task_sample_init();
 
 	app_bt_init();

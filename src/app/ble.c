@@ -132,6 +132,15 @@ static void bt_connected(struct bt_conn *conn, uint8_t err) {
 	if (ret != 0) {
 		LOG_WRN("MTU exchange request failed (%d)", ret);
 	}
+
+	ret = bt_conn_le_param_update(conn, BT_LE_CONN_PARAM(
+		BT_GAP_US_TO_CONN_INTERVAL(7500),
+		BT_GAP_US_TO_CONN_INTERVAL(15000),
+		0,
+		BT_GAP_MS_TO_CONN_TIMEOUT(3000)));
+	if (ret != 0) {
+		LOG_WRN("connection parameter update request failed (%d)", ret);
+	}
 }
 
 /* 蓝牙断线回调 */
@@ -166,11 +175,15 @@ static void bt_link_data_len_updated(struct bt_conn *conn, struct bt_conn_le_dat
 static void bt_link_params_updated(struct bt_conn *conn,
     uint16_t interval,
     uint16_t latency,
-    uint16_t timeout) {
+    uint16_t timeout)
+{
+	LOG_WRN("bt_link_params_updated interval:%d latency:%d timeout:%d", interval, latency, timeout);
+	
 	ARG_UNUSED(interval);
 	ARG_UNUSED(latency);
 	ARG_UNUSED(timeout);
-	bt_log_link(conn);
+
+	// bt_log_link(conn);
 }
 
 static void bt_link_negotiate(struct k_work *work) {

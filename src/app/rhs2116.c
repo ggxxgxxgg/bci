@@ -9,17 +9,18 @@
 #include <zephyr/bluetooth/uuid.h>
 #include <zephyr/data/json.h>
 #include <zephyr/logging/log.h>
-LOG_MODULE_REGISTER(rhs2116, LOG_LEVEL_INF);
-#if defined(CONFIG_MCUMGR_TRANSPORT_BT)
-#include <zephyr/mgmt/mcumgr/transport/smp_bt.h>
-#endif
 #include <zephyr/sys/atomic.h>
 #include <zephyr/sys/byteorder.h>
 #include <zephyr/sys/printk.h>
+#if defined(CONFIG_MCUMGR_TRANSPORT_BT)
+#include <zephyr/mgmt/mcumgr/transport/smp_bt.h>
+#endif
 
 #include <errno.h>
 #include <stdio.h>
 #include <string.h>
+
+LOG_MODULE_REGISTER(rhs2116, LOG_LEVEL_INF);
 
 /* 引脚和有效电平由板级设备树提供。 */
 static const struct gpio_dt_spec lt3471_en =
@@ -71,10 +72,10 @@ int init_rhs2116(void)
 
 	err = gpio_pin_set_dt(&rhs2116_en, 1);
 	if (err != 0) {
-		LOG_ERR("RHS2116 VDD enable failed (%d)", err);
+		LOG_ERR("VDD enable failed (%d)", err);
 		return err;
 	}
-	LOG_INF("RHS2116 VDD enable asserted");
+	LOG_INF("VDD enable asserted");
 	k_sleep(K_MSEC(10));
 
 	/* 两路电源启动后读取芯片标识并写入初始寄存器，再应用采集参数。 */
@@ -83,16 +84,27 @@ int init_rhs2116(void)
 		log_rhs2116_rom();
 		return err;
 	}
+
+	/* 写 adc 直流偏置 */
 	err = rhs2116_write_register(&rhs, RHS2116_REG_ADC_BIAS, 0, 0x00c7);
-	if (err == 0) {
-		err = rhs2116_set_filter(EMG_DEFAULT_FILTER);
-	}
 	if (err != 0) {
-		LOG_ERR("RHS2116 startup filter configuration failed (%d)", err);
+		LOG_ERR("set adc bias failed (%d)", err);
 		return err;
 	}
 
-	LOG_INF("LT3471 enabled, RHS2116 ready");
+	err = rhs2116_set_filter(EMG_DEFAULT_FILTER);
+	if (err != 0) {
+		LOG_ERR("startup filter configuration failed (%d)", err);
+		return err;
+	}
+
+	LOG_INF("startup filter: lb=%d Hz, ub=%d Hz, DSP=%s, DSP cutoff code=%u",
+		(int)FIELD_GET(EMG_LOWER_MASK, EMG_DEFAULT_FILTER) - 1,
+		(int)FIELD_GET(EMG_UPPER_MASK, EMG_DEFAULT_FILTER) - 1,
+		(EMG_DEFAULT_FILTER & EMG_DSP_ENABLE) != 0 ? "on" : "off",
+		(unsigned int)FIELD_GET(EMG_DSP_CUTOFF_MASK, EMG_DEFAULT_FILTER));
+
+	LOG_INF("init done");
 	return 0;
 }
 
@@ -121,8 +133,9 @@ int rhs2116_set_filter(uint32_t filter)
 	/* Zero-encoded bandwidth fields retain the reference startup settings.
 	 * Explicit zero selects the endpoint of the reference lookup table.
 	 */
-	return rhs2116_configure_filter(&rhs, (int)FIELD_GET(EMG_LOWER_MASK, filter) - 1,
-				       (int)FIELD_GET(EMG_UPPER_MASK, filter) - 1,
-				       (filter & EMG_DSP_ENABLE) != 0,
-				       FIELD_GET(EMG_DSP_CUTOFF_MASK, filter));
+	return rhs2116_configure_filter(&rhs, 
+		(int)FIELD_GET(EMG_LOWER_MASK, filter) - 1,
+		(int)FIELD_GET(EMG_UPPER_MASK, filter) - 1,
+		(filter & EMG_DSP_ENABLE) != 0,
+		FIELD_GET(EMG_DSP_CUTOFF_MASK, filter));
 }

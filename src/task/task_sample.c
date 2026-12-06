@@ -14,7 +14,6 @@
 #include <zephyr/mgmt/mcumgr/transport/smp_bt.h>
 #endif
 #include <zephyr/sys/atomic.h>
-#include <zephyr/sys/byteorder.h>
 #include <zephyr/sys/printk.h>
 
 #include <stdio.h>
@@ -85,19 +84,6 @@ static void fill_mock_samples(
 }
 #endif
 
-/* 每次扫描生成一条大端记录：8 字节时间戳、2 字节通道数和 16 路 AC 值。 */
-static void sample_encode(
-	uint8_t *record, 
-	uint64_t us, 
-	const rhs2116_sample_t samples[EMG_CHANNELS])
-{
-	sys_put_be64(us, record);
-	sys_put_be16(EMG_CHANNELS, record + 8);
-	for (size_t ch = 0; ch < EMG_CHANNELS; ++ch) {
-		sys_put_be16(samples[ch].ac, record + 10 + 2 * ch);
-	}
-}
-
 void task_sample_set_running(bool running)
 {
 	atomic_set(&sample_status, running ? EMG_SAMPLE_RUNNING : EMG_SAMPLE_STOPPED);
@@ -109,15 +95,14 @@ void task_sample_restart(void)
 	atomic_inc(&sample_version);
 }
 
-bool task_sample_packet_is_current(atomic_val_t packet_version)
+bool task_sample_version_is_current(atomic_val_t version)
 {
 	return atomic_get(&sample_status) == EMG_SAMPLE_RUNNING &&
-		packet_version == atomic_get(&sample_version);
+		version == atomic_get(&sample_version);
 }
 
 static void sampler_thread_fn(void *p1, void *p2, void *p3)
 {
-	emg_packet_t packet = {.bytes = {EMG_PACKET_HEADER}};
 	rhs2116_sample_t samples[EMG_CHANNELS];
 
 	uint64_t sample_start_us = k_ticks_to_us_floor64(k_uptime_ticks());
@@ -125,7 +110,6 @@ static void sampler_thread_fn(void *p1, void *p2, void *p3)
 	uint32_t emg_filter_current = EMG_DEFAULT_FILTER;
 	uint32_t emg_config_current = atomic_get(&emg_config);
 	uint32_t emg_config_rate_current  = emg_config_current & EMG_RATE_MASK;
-	size_t   packet_count = 0;
 	uint32_t sample_index = 0;
 
 	uint32_t sample_success_num     = 0;
@@ -164,7 +148,6 @@ static void sampler_thread_fn(void *p1, void *p2, void *p3)
 		/* 配置参数更新 */
 		if (emg_config_req != emg_config_current) {
 			emg_config_current = emg_config_req;
-			packet_count = 0;
 		}
 
 		/* 采样率变化时重启周期定时器，并从新的时间起点计算采样记录 */
@@ -173,7 +156,6 @@ static void sampler_thread_fn(void *p1, void *p2, void *p3)
 			sample_start_us = current_us;
 
 			sample_index    = 0;
-			packet_count = 0;
 			thread_start_us = current_us;
 			sample_success_num     = 0;
 			sample_error_num       = 0;
@@ -190,7 +172,6 @@ static void sampler_thread_fn(void *p1, void *p2, void *p3)
 
 		/* 判断滤波设置是否过期 */
 		if (emg_filter_current != emg_filter_req) {
-			packet_count = 0;
 #if BCI_MOCK_RHS2116
 			emg_filter_current = emg_filter_req;
 #else
@@ -207,14 +188,6 @@ static void sampler_thread_fn(void *p1, void *p2, void *p3)
 		/* 采集已停止时，本轮先不采样 */
 		if (status == EMG_SAMPLE_STOPPED) {
 			continue;
-		}
-
-		/* 识别当前正在组装的数据包是否属于旧一轮采集 */
-		if (packet_version_current != packet.version) {
-			packet.version  = packet_version_current;
-			sample_start_us = current_us;
-			sample_index = 0;
-			packet_count = 0;
 		}
 
 #if 1
@@ -273,16 +246,17 @@ static void sampler_thread_fn(void *p1, void *p2, void *p3)
 		uint64_t sample_elapsed_us = sample_stop_us - sample_start_us;
 		the_longest_scan_us = MAX(the_longest_scan_us, sample_elapsed_us);
 		
-		/* 填入数据 */
-		sample_encode(&packet.bytes[1 + packet_count * EMG_RECORD_SIZE], sample_stop_us, samples);
-		
-		/* 凑满 10 条记录才入队。队列已满时丢弃这一包，让采样线程继续运行。 */
-		if (++packet_count == EMG_SAMPLES_PER_NOTIFICATION) {
-			packet_count = 0;
-			err = task_sample_submit_data(&packet);
-			if (err != 0) {
-				LOG_WRN("submit data failed (%d)", err);
-				++sample_queue_drops_num;
+		/* 只提交原始采样和时间戳，通知编码由蓝牙发送端完成。 */
+		emg_sample_t sample = {
+			.version = packet_version_current,
+			.timestamp_us = sample_stop_us,
+		};
+		memcpy(sample.channels, samples, sizeof(sample.channels));
+		err = emg_tx_submit(&sample);
+		if (err != 0) {
+			++sample_queue_drops_num;
+			if (sample_queue_drops_num == 1U) {
+				LOG_WRN("EMG TX queue full; dropping sample records");
 			}
 		}
 	}

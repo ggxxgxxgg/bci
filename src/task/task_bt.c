@@ -63,11 +63,68 @@ static const struct json_obj_descr fade_command_descr[] = {
     [FADE_FIELD_DSP_CUTOFF]    = JSON_OBJ_DESCR_PRIM(struct fade_command, dspCf, JSON_TOK_NUMBER),
 };
 
-/* 采样线程把整包复制到队列，蓝牙工作任务从队列取包发送。 */
-K_MSGQ_DEFINE(emg_packets, sizeof(emg_packet_t), 16, 4);
+/* 保持最多缓存 12 个完整通知包对应的采样记录。 */
+K_MSGQ_DEFINE(emg_samples, sizeof(emg_sample_t),
+	      12U * EMG_SAMPLES_PER_NOTIFICATION, 4);
+#define EMG_TX_MAX_INFLIGHT 8
+
+static emg_packet_t emg_tx_packet;
+static size_t emg_tx_packet_count;
+static bool emg_tx_packet_ready;
+static atomic_t emg_tx_partial_count = ATOMIC_INIT(0);
+static atomic_t emg_tx_retry_waiting = ATOMIC_INIT(0);
+
+static void emg_tx_encode_record(uint8_t *record, const emg_sample_t *sample)
+{
+	sys_put_be64(sample->timestamp_us, record);
+	sys_put_be16(EMG_CHANNELS, record + 8);
+
+	for (size_t ch = 0; ch < EMG_CHANNELS; ++ch) {
+		sys_put_be16(sample->channels[ch].ac, record + 10 + 2 * ch);
+	}
+}
 
 static void emg_send_work_cb(struct k_work *work);
 K_WORK_DELAYABLE_DEFINE(emg_send_work, emg_send_work_cb);
+
+static bool emg_tx_build_packet(void)
+{
+	emg_sample_t sample;
+
+	while (k_msgq_get(&emg_samples, &sample, K_NO_WAIT) == 0) {
+		if (!task_sample_version_is_current(sample.version)) {
+			emg_tx_packet_count = 0;
+			atomic_clear(&emg_tx_partial_count);
+			continue;
+		}
+
+		if (emg_tx_packet_count != 0U &&
+		    sample.version != emg_tx_packet.version) {
+			emg_tx_packet_count = 0;
+			atomic_clear(&emg_tx_partial_count);
+		}
+
+		if (emg_tx_packet_count == 0U) {
+			emg_tx_packet.version = sample.version;
+			emg_tx_packet.bytes[0] = EMG_PACKET_HEADER;
+		}
+
+		emg_tx_encode_record(
+			&emg_tx_packet.bytes[1U +
+			 emg_tx_packet_count * EMG_RECORD_SIZE],
+			&sample);
+		++emg_tx_packet_count;
+		atomic_set(&emg_tx_partial_count, emg_tx_packet_count);
+
+		if (emg_tx_packet_count == EMG_SAMPLES_PER_NOTIFICATION) {
+			emg_tx_packet_count = 0;
+			atomic_clear(&emg_tx_partial_count);
+			return true;
+		}
+	}
+
+	return false;
+}
 
 /* 订阅状态由蓝牙回调更新，采样线程和发送任务共同读取。 */
 atomic_t emg_config = ATOMIC_INIT(EMG_DEFAULT_SAMPLE_RATE_HZ | RHS2116_FLAG_UPDATE |
@@ -79,7 +136,19 @@ atomic_t emg_is_subscribed;/* 订阅 emg 数据标志位 */
 static atomic_t bt_fad3_send_ok = ATOMIC_INIT(0);
 static atomic_t bt_fad3_send_error = ATOMIC_INIT(0);
 static atomic_t bt_fad3_send_completed = ATOMIC_INIT(0);
-static atomic_t bt_fad3_send_pending = ATOMIC_INIT(0);
+static atomic_t bt_fad3_send_inflight = ATOMIC_INIT(0);
+
+static void emg_tx_release_slot(void)
+{
+	atomic_val_t inflight;
+
+	do {
+		inflight = atomic_get(&bt_fad3_send_inflight);
+		if (inflight <= 0) {
+			return;
+		}
+	} while (!atomic_cas(&bt_fad3_send_inflight, inflight, inflight - 1));
+}
 
 /* uuid 描述 */
 static struct bt_uuid_16 service_uuid = BT_UUID_INIT_16(0xFADE);
@@ -322,61 +391,74 @@ static void fad3_send_cb(struct bt_conn *conn, void *user_data)
 	ARG_UNUSED(user_data);
 
 	atomic_inc(&bt_fad3_send_completed);
-	atomic_clear(&bt_fad3_send_pending);
-	k_work_schedule(&emg_send_work, K_NO_WAIT);
+	emg_tx_release_slot();
+	if (atomic_get(&emg_tx_retry_waiting)) {
+		k_work_reschedule(&emg_send_work, K_NO_WAIT);
+	} else {
+		k_work_schedule(&emg_send_work, K_NO_WAIT);
+	}
 }
 
 static void emg_send_work_cb(struct k_work *work)
 {
-	struct emg_packet packet;
+	atomic_clear(&emg_tx_retry_waiting);
 
-	if (atomic_get(&bt_fad3_send_pending)) {
+	if (atomic_get(&emg_is_subscribed) == 0) {
+		k_msgq_purge(&emg_samples);
+		emg_tx_packet_count = 0;
+		emg_tx_packet_ready = false;
+		atomic_clear(&emg_tx_partial_count);
 		return;
 	}
 
-	/* 查看队列中有无数据 */
-	if (k_msgq_peek(&emg_packets, &packet) != 0) {
-		return;
-	}
+	while (atomic_get(&bt_fad3_send_inflight) < EMG_TX_MAX_INFLIGHT) {
+		if (atomic_get(&emg_is_subscribed) == 0) {
+			k_msgq_purge(&emg_samples);
+			emg_tx_packet_count = 0;
+			emg_tx_packet_ready = false;
+			atomic_clear(&emg_tx_partial_count);
+			return;
+		}
 
-	/* 接受方订阅了心率数据 当前数据包版本匹配 采集已经开始 */
-    atomic_val_t emg_is_subscribed_val = atomic_get(&emg_is_subscribed);
-    bool need_send = (emg_is_subscribed_val != 0) &&
-		task_sample_packet_is_current(packet.version);
-	if (need_send) {
-        /* 非阻塞发送数据包 */
+		if (!emg_tx_packet_ready) {
+			emg_tx_packet_ready = emg_tx_build_packet();
+			if (!emg_tx_packet_ready) {
+				return;
+			}
+		}
+
+		if (!task_sample_version_is_current(emg_tx_packet.version)) {
+			emg_tx_packet_ready = false;
+			emg_tx_packet_count = 0;
+			atomic_clear(&emg_tx_partial_count);
+			continue;
+		}
+
 		struct bt_gatt_notify_params params = {
 			.attr = DATA_ATTR,
-			.data = packet.bytes,
-			.len  = sizeof(packet.bytes),
+			.data = emg_tx_packet.bytes,
+			.len  = sizeof(emg_tx_packet.bytes),
 			.func = fad3_send_cb,
 		};
 
-		atomic_set(&bt_fad3_send_pending, 1);
+		atomic_inc(&bt_fad3_send_inflight);
 		int err = bt_gatt_notify_cb(NULL, &params);
 		if (err == 0) {
 			atomic_inc(&bt_fad3_send_ok);
-			(void)k_msgq_get(&emg_packets, &packet, K_NO_WAIT);
-			return;
-		} else {
-			atomic_clear(&bt_fad3_send_pending);
-			LOG_WRN("bt_gatt_notify_cb failed: %d", err);
-			atomic_inc(&bt_fad3_send_error);
+			emg_tx_packet_ready = false;
+			continue;
 		}
 
-        /* 遇到错误重新安排发送 */
+		emg_tx_release_slot();
+		LOG_WRN("bt_gatt_notify_cb failed: %d", err);
+		atomic_inc(&bt_fad3_send_error);
+
 		if (err == -ENOMEM || err == -ENOBUFS || err == -EAGAIN) {
+			atomic_set(&emg_tx_retry_waiting, 1);
 			k_work_reschedule(k_work_delayable_from_work(work), K_MSEC(15));
 			return;
 		}
-	}
-
-    /* 数据包处理完成后移除队列 */
-	(void)k_msgq_get(&emg_packets, &packet, K_NO_WAIT);
-	
-    /* 如果还有数据包积压，再安排一次发送任务 */
-    if (k_msgq_num_used_get(&emg_packets) != 0) {
-		k_work_schedule(k_work_delayable_from_work(work), K_NO_WAIT);
+		emg_tx_packet_ready = false;
 	}
 }
 
@@ -387,15 +469,20 @@ void user_bt_connected_cb(void){
 void user_bt_disconnected_cb(void){
 	task_sample_set_running(false);
 	atomic_clear(&emg_is_subscribed);
-	atomic_clear(&bt_fad3_send_pending);
+	atomic_clear(&bt_fad3_send_inflight);
 }
 
-int task_sample_submit_data(const emg_packet_t *packet){
-	if (k_msgq_put(&emg_packets, packet, K_NO_WAIT) != 0) {
-        return -1;
-    }
+int emg_tx_submit(const emg_sample_t *sample)
+{
+	int err = k_msgq_put(&emg_samples, sample, K_NO_WAIT);
+	if (err != 0) {
+		return err;
+	}
 
-	if (!atomic_get(&bt_fad3_send_pending)) {
+	if (atomic_get(&bt_fad3_send_inflight) < EMG_TX_MAX_INFLIGHT &&
+	    !atomic_get(&emg_tx_retry_waiting) &&
+	    k_msgq_num_used_get(&emg_samples) +
+		    atomic_get(&emg_tx_partial_count) >= EMG_SAMPLES_PER_NOTIFICATION) {
 		k_work_schedule(&emg_send_work, K_NO_WAIT);
 	}
 	return 0;

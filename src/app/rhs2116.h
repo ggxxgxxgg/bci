@@ -15,7 +15,11 @@
 #define EMG_UPPER_MASK               GENMASK(24, 10)
 #define EMG_DSP_ENABLE               BIT(25)
 #define EMG_DSP_CUTOFF_MASK          GENMASK(29, 26)
-#define EMG_DEFAULT_FILTER           (EMG_DSP_ENABLE | FIELD_PREP(EMG_DSP_CUTOFF_MASK, 10))
+// #define EMG_DEFAULT_FILTER           (EMG_DSP_ENABLE | FIELD_PREP(EMG_DSP_CUTOFF_MASK, 10))
+#define EMG_DEFAULT_FILTER (FIELD_PREP(EMG_LOWER_MASK, 10U + 1U) | \
+                            FIELD_PREP(EMG_UPPER_MASK, 500U + 1U) | \
+                            EMG_DSP_ENABLE | \
+                            FIELD_PREP(EMG_DSP_CUTOFF_MASK, 10U))
 #define LT3471_STARTUP_DELAY_MS      100
 
 extern rhs2116_handle_t rhs;

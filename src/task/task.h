@@ -5,22 +5,27 @@
 #include "ble.h"
 #include "rhs2116.h"
 
-#define BCI_MOCK_RHS2116 1
+#define BCI_MOCK_RHS2116 0
 #define MOCK_SINE_PERIOD_SAMPLES 256U
 
-/* 队列的数据包 */
 typedef struct emg_packet {
 	atomic_val_t version;
 	uint8_t bytes[EMG_PACKET_SIZE];
-}emg_packet_t;
+} emg_packet_t;
+
+typedef struct {
+	atomic_val_t version;
+	uint64_t timestamp_us;
+	rhs2116_sample_t channels[EMG_CHANNELS];
+} emg_sample_t;
 
 extern atomic_t emg_config;
 extern atomic_t emg_filter;
 
-int  task_sample_submit_data(const emg_packet_t *packet);
+int emg_tx_submit(const emg_sample_t *sample);
 void task_sample_set_running(bool running);
 void task_sample_restart(void);
-bool task_sample_packet_is_current(atomic_val_t packet_version);
+bool task_sample_version_is_current(atomic_val_t version);
 
 void task_sample_init();
 
