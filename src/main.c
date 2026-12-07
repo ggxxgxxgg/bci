@@ -1,5 +1,6 @@
 #include "ble.h"
 #include "rhs2116.h"
+#include "task/task.h"
 
 #include <zephyr/kernel.h>
 #include <zephyr/bluetooth/att.h>
@@ -9,21 +10,15 @@
 #include <zephyr/bluetooth/uuid.h>
 #include <zephyr/data/json.h>
 #include <zephyr/logging/log.h>
-#if defined(CONFIG_MCUMGR_TRANSPORT_BT)
-#include <zephyr/mgmt/mcumgr/transport/smp_bt.h>
-#endif
 #include <zephyr/sys/atomic.h>
 #include <zephyr/sys/byteorder.h>
 #include <zephyr/sys/printk.h>
-
-#include <stdio.h>
-#include <string.h>
-
-#include "task/task.h"
+#if defined(CONFIG_MCUMGR_TRANSPORT_BT)
+#include <zephyr/mgmt/mcumgr/transport/smp_bt.h>
+#endif
 
 LOG_MODULE_REGISTER(main, LOG_LEVEL_INF);
 
-BUILD_ASSERT(EMG_PACKET_SIZE == 421U, "FAD3 notification must be 421 bytes");
 
 int main(void)
 {

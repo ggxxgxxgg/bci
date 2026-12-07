@@ -16,15 +16,11 @@
 #include <zephyr/mgmt/mcumgr/transport/smp_bt.h>
 #endif
 
-#include <errno.h>
 #include <stdio.h>
 #include <string.h>
 
 LOG_MODULE_REGISTER(rhs2116, LOG_LEVEL_INF);
 
-/* 引脚和有效电平由板级设备树提供。 */
-static const struct gpio_dt_spec lt3471_en =
-	GPIO_DT_SPEC_GET(DT_PATH(zephyr_user), lt3471_en_gpios);
 static const struct gpio_dt_spec rhs2116_en =
 	GPIO_DT_SPEC_GET(DT_PATH(zephyr_user), rhs2116_en_gpios);
 static const struct gpio_dt_spec rhs2116_stim_en =
@@ -36,8 +32,7 @@ int init_rhs2116(void)
 {
 	int err;
 
-	if (!gpio_is_ready_dt(&lt3471_en) || !gpio_is_ready_dt(&rhs2116_en) ||
-	    !gpio_is_ready_dt(&rhs2116_stim_en)) {
+	if (!gpio_is_ready_dt(&rhs2116_en) || !gpio_is_ready_dt(&rhs2116_stim_en)) {
 		LOG_ERR("RHS2116 power or stimulation GPIO is not ready");
 		return -ENODEV;
 	}
@@ -47,34 +42,25 @@ int init_rhs2116(void)
 		LOG_ERR("RHS2116 STIM_EN GPIO configuration failed (%d)", err);
 		return err;
 	}
-	err = gpio_pin_configure_dt(&lt3471_en, GPIO_OUTPUT_INACTIVE);
-	if (err != 0) {
-		LOG_ERR("LT3471 EN GPIO configuration failed (%d)", err);
-		return err;
-	}
+	
 	err = gpio_pin_configure_dt(&rhs2116_en, GPIO_OUTPUT_INACTIVE);
 	if (err != 0) {
 		LOG_ERR("RHS2116 VDD enable GPIO configuration failed (%d)", err);
 		return err;
 	}
+
 	err = rhs2116_nrfx_bind(&rhs);
 	if (err != 0) {
 		LOG_ERR("RHS2116 SPI bind failed (%d)", err);
 		return err;
 	}
 
-	err = gpio_pin_set_dt(&lt3471_en, 1);
-	if (err != 0) {
-		LOG_ERR("LT3471 enable failed (%d)", err);
-		return err;
-	}
-	k_sleep(K_MSEC(LT3471_STARTUP_DELAY_MS));
-
 	err = gpio_pin_set_dt(&rhs2116_en, 1);
 	if (err != 0) {
 		LOG_ERR("VDD enable failed (%d)", err);
 		return err;
 	}
+
 	LOG_INF("VDD enable asserted");
 	k_sleep(K_MSEC(10));
 
@@ -92,6 +78,7 @@ int init_rhs2116(void)
 		return err;
 	}
 
+	/* 滤波器设置 */
 	err = rhs2116_set_filter(EMG_DEFAULT_FILTER);
 	if (err != 0) {
 		LOG_ERR("startup filter configuration failed (%d)", err);

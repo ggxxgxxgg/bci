@@ -1,6 +1,7 @@
 #pragma once
 
 #include "driver_rhs2116_nrfx.h"
+#include <zephyr/kernel.h>
 
 #define EMG_CHANNELS                 RHS2116_CHANNEL_COUNT
 #define EMG_SAMPLES_PER_NOTIFICATION 10U
@@ -20,7 +21,8 @@
                             FIELD_PREP(EMG_UPPER_MASK, 500U + 1U) | \
                             EMG_DSP_ENABLE | \
                             FIELD_PREP(EMG_DSP_CUTOFF_MASK, 10U))
-#define LT3471_STARTUP_DELAY_MS      100
+
+BUILD_ASSERT(EMG_PACKET_SIZE == 421U, "FAD3 notification must be 421 bytes");
 
 extern rhs2116_handle_t rhs;
 
