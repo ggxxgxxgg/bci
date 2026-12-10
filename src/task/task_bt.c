@@ -9,9 +9,7 @@
 #include <zephyr/sys/atomic.h>
 #include <zephyr/sys/byteorder.h>
 #include <zephyr/sys/printk.h>
-#if defined(CONFIG_MCUMGR_TRANSPORT_BT)
 #include <zephyr/mgmt/mcumgr/transport/smp_bt.h>
-#endif
 
 #include <stdio.h>
 #include <string.h>

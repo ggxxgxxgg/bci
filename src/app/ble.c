@@ -10,9 +10,7 @@
 #include <zephyr/bluetooth/uuid.h>
 #include <zephyr/data/json.h>
 #include <zephyr/logging/log.h>
-#if defined(CONFIG_MCUMGR_TRANSPORT_BT)
 #include <zephyr/mgmt/mcumgr/transport/smp_bt.h>
-#endif
 #include <zephyr/sys/atomic.h>
 #include <zephyr/sys/byteorder.h>
 #include <zephyr/sys/printk.h>
@@ -261,20 +259,4 @@ void bt_log_link_rssi(struct bt_conn *conn) {
 	} else {
 		LOG_WRN("BLE link RSSI read failed (%d)", err);
 	}
-}
-
-int app_bt_init(){
-	int err = -1;
-
-	err = bt_enable(NULL);
-	if (err != 0) {
-		LOG_ERR("init failed (%d)", err);
-		return err;
-	}
-
-	return 0;
-}
-
-void app_bt_ad_start() {
-	k_work_schedule(&bt_advertise_work, K_NO_WAIT);
 }

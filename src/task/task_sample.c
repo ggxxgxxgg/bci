@@ -10,9 +10,7 @@
 #include <zephyr/bluetooth/uuid.h>
 #include <zephyr/data/json.h>
 #include <zephyr/logging/log.h>
-#if defined(CONFIG_MCUMGR_TRANSPORT_BT)
 #include <zephyr/mgmt/mcumgr/transport/smp_bt.h>
-#endif
 #include <zephyr/sys/atomic.h>
 #include <zephyr/sys/printk.h>
 

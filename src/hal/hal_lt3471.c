@@ -1,4 +1,4 @@
-#include "lt3471.h"
+#include "hal_lt3471.h"
 
 #include <zephyr/kernel.h>
 #include <zephyr/drivers/gpio.h>
@@ -12,9 +12,7 @@
 #include <zephyr/sys/atomic.h>
 #include <zephyr/sys/byteorder.h>
 #include <zephyr/sys/printk.h>
-#if defined(CONFIG_MCUMGR_TRANSPORT_BT)
 #include <zephyr/mgmt/mcumgr/transport/smp_bt.h>
-#endif
 
 #include <stdio.h>
 #include <string.h>
@@ -38,12 +36,12 @@ int hal_lt3471_init(){
 		return err;
 	}
 
-    err = gpio_pin_set_dt(&lt3471_en, 1);
-	if (err != 0) {
-		LOG_ERR("LT3471 enable failed (%d)", err);
-		return err;
-	}
-	k_sleep(K_MSEC(LT3471_STARTUP_DELAY_MS));
+    // err = gpio_pin_set_dt(&lt3471_en, 1);
+	// if (err != 0) {
+	// 	LOG_ERR("LT3471 enable failed (%d)", err);
+	// 	return err;
+	// }
+	// k_sleep(K_MSEC(LT3471_STARTUP_DELAY_MS));
 
     return 0;
 }

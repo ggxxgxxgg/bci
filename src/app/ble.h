@@ -3,7 +3,6 @@
 #include <zephyr/bluetooth/conn.h>
 #include <zephyr/sys/atomic.h>
 
-int app_bt_init();
 void app_bt_ad_start();
 
 void bt_log_link(struct bt_conn *conn);

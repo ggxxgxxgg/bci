@@ -15,6 +15,9 @@ target_sources(app
   src/main.c
   src/app/ble.c
   src/app/rhs2116.c
+  src/hal/hal_ble.c
+  src/hal/hal_lt3471.c
+  src/hal/hal.c
   src/task/task_bt.c
   src/task/task_sample.c
 )
