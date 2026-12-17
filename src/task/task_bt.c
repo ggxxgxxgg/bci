@@ -68,19 +68,11 @@ K_MSGQ_DEFINE(emg_samples, sizeof(emg_sample_t),
 
 static emg_packet_t emg_tx_packet;
 static size_t emg_tx_packet_count;
+static uint64_t emg_tx_first_timestamp_us;
+static uint64_t emg_tx_last_timestamp_us;
 static bool emg_tx_packet_ready;
 static atomic_t emg_tx_partial_count = ATOMIC_INIT(0);
 static atomic_t emg_tx_retry_waiting = ATOMIC_INIT(0);
-
-static void emg_tx_encode_record(uint8_t *record, const emg_sample_t *sample)
-{
-	sys_put_be64(sample->timestamp_us, record);
-	sys_put_be16(EMG_CHANNELS, record + 8);
-
-	for (size_t ch = 0; ch < EMG_CHANNELS; ++ch) {
-		sys_put_be16(sample->channels[ch].ac, record + 10 + 2 * ch);
-	}
-}
 
 static void emg_send_work_cb(struct k_work *work);
 K_WORK_DELAYABLE_DEFINE(emg_send_work, emg_send_work_cb);
@@ -97,7 +89,9 @@ static bool emg_tx_build_packet(void)
 		}
 
 		if (emg_tx_packet_count != 0U &&
-		    sample.version != emg_tx_packet.version) {
+		    (sample.version != emg_tx_packet.version ||
+		     sample.timestamp_us <= emg_tx_last_timestamp_us ||
+		     sample.timestamp_us - emg_tx_first_timestamp_us > UINT16_MAX)) {
 			emg_tx_packet_count = 0;
 			atomic_clear(&emg_tx_partial_count);
 		}
@@ -105,12 +99,20 @@ static bool emg_tx_build_packet(void)
 		if (emg_tx_packet_count == 0U) {
 			emg_tx_packet.version = sample.version;
 			emg_tx_packet.bytes[0] = EMG_PACKET_HEADER;
+			emg_tx_first_timestamp_us = sample.timestamp_us;
+			sys_put_be24((uint32_t)(sample.timestamp_us & 0xffffffU),
+				     &emg_tx_packet.bytes[1]);
+		} else {
+			sys_put_be16((uint16_t)(sample.timestamp_us - emg_tx_first_timestamp_us),
+				     &emg_tx_packet.bytes[4U + (emg_tx_packet_count - 1U) * 2U]);
 		}
 
-		emg_tx_encode_record(
-			&emg_tx_packet.bytes[1U +
-			 emg_tx_packet_count * EMG_RECORD_SIZE],
-			&sample);
+		uint8_t *adc = &emg_tx_packet.bytes[EMG_ADC_OFFSET +
+						  emg_tx_packet_count * EMG_CHANNELS * 2U];
+		for (size_t ch = 0; ch < EMG_CHANNELS; ++ch) {
+			sys_put_be16(sample.channels[ch].ac, &adc[ch * 2U]);
+		}
+		emg_tx_last_timestamp_us = sample.timestamp_us;
 		++emg_tx_packet_count;
 		atomic_set(&emg_tx_partial_count, emg_tx_packet_count);
 

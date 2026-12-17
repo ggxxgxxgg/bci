@@ -223,7 +223,7 @@ static void sampler_thread_fn(void *p1, void *p2, void *p3)
 			LOG_WRN("sampling missed period: %d", missed_periods);
 		}
 
-		uint64_t sample_start_us = k_cyc_to_us_ceil64(k_cycle_get_32());
+		uint32_t scan_start_cycles = k_cycle_get_32();
 
 #if BCI_MOCK_RHS2116
 		fill_mock_samples(sample_index, samples);
@@ -238,10 +238,11 @@ static void sampler_thread_fn(void *p1, void *p2, void *p3)
 		++sample_success_num;
 
 		/* 记录这次采样的us时间戳 */
-		uint64_t sample_stop_us = k_cyc_to_us_ceil64(k_cycle_get_32());
+		uint32_t scan_cycles = k_cycle_get_32() - scan_start_cycles;
+		uint64_t sample_stop_us = k_ticks_to_us_floor64(k_uptime_ticks());
 
 		/* 计算采样所需时间 */
-		uint64_t sample_elapsed_us = sample_stop_us - sample_start_us;
+		uint64_t sample_elapsed_us = k_cyc_to_us_ceil64(scan_cycles);
 		the_longest_scan_us = MAX(the_longest_scan_us, sample_elapsed_us);
 		
 		/* 只提交原始采样和时间戳，通知编码由蓝牙发送端完成。 */

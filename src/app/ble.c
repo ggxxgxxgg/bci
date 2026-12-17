@@ -125,7 +125,7 @@ static void bt_connected(struct bt_conn *conn, uint8_t err) {
 	k_work_reschedule(&bt_link_negotiate_work, K_MSEC(500));
 
 	/* ATT/GATT 层（应用层），减少应用/GATT 分包 */
-	/* 连接后发起 ATT MTU 交换，为 421 字节的 FAD3 通知预留空间。 */
+	/* 连接后发起 ATT MTU 交换，为 240 字节的 FAD3 通知预留空间。 */
 	ret = bt_gatt_exchange_mtu(conn, &bt_mtu_params);
 	if (ret != 0) {
 		LOG_WRN("MTU exchange request failed (%d)", ret);
